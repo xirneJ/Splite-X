@@ -45,6 +45,11 @@ class SplitIntegralFlow(nn.Module):
         loss_weights: dict | None = None,
         min_time_gap: float = 1e-4,
         cfg_scale: float = 1.0,
+        teacher_net: nn.Module | None = None,
+        teacher_cfg_scale: float = 1.0,
+        use_teacher_boundary: bool = False,
+        teacher_boundary_weight: float = 1.0,
+        teacher_boundary_sigma_min: float = 1e-6,
     ):
         super().__init__()
         self.student = student_net
@@ -62,6 +67,24 @@ class SplitIntegralFlow(nn.Module):
         self.lambda_second = float(weights.get("second", weights.get("lambda_second", 1.0)))
         if min(self.lambda_global, self.lambda_first, self.lambda_second) < 0:
             raise ValueError("loss weights must be non-negative")
+
+        # Optional SplitMeanFlow-style teacher boundary distillation.  The
+        # zero-interval limit of the internal mean velocity is the instantaneous
+        # velocity g(z_t, t, t) = dz/dtau; the teacher (which uses the opposite
+        # time convention, t_teacher = 1 - tau) predicts dx/dt = -(dz/dtau).
+        self.use_teacher_boundary = bool(use_teacher_boundary)
+        self.teacher_net = teacher_net
+        self.teacher_cfg_scale = float(teacher_cfg_scale)
+        self.teacher_boundary_weight = float(teacher_boundary_weight)
+        self.teacher_boundary_sigma_min = float(teacher_boundary_sigma_min)
+        if self.use_teacher_boundary:
+            if teacher_net is None:
+                raise ValueError(
+                    "use_teacher_boundary=True requires a teacher network"
+                )
+            for parameter in self.teacher_net.parameters():
+                parameter.requires_grad = False
+            self.teacher_net.eval()
 
     def sample_ordered_times(self, batch_size: int):
         """Sample r < s < t in [0, 1] for the current training device."""
@@ -145,8 +168,16 @@ class SplitIntegralFlow(nn.Module):
             "loss_first": loss_first,
             "loss_second": loss_second,
         }
+        boundary_parts = None
+        if self.use_teacher_boundary:
+            boundary_parts = self._teacher_boundary_loss(
+                x0, noise, c, force_drop_ids
+            )
+            boundary_loss = boundary_parts["loss"]
+            result["loss"] = loss + self.teacher_boundary_weight * boundary_loss
+            result["loss_boundary"] = boundary_loss.detach()
         if return_parts:
-            result["parts"] = {
+            parts = {
                 "r": r,
                 "s": s,
                 "t": t,
@@ -161,7 +192,66 @@ class SplitIntegralFlow(nn.Module):
                 "I1_target": I1_target,
                 "I2_target": I2_target,
             }
+            if boundary_parts is not None:
+                parts.update(
+                    {
+                        "boundary_tau": boundary_parts["tau"],
+                        "boundary_z": boundary_parts["z"],
+                        "boundary_g_pred": boundary_parts["g_pred"],
+                        "boundary_teacher_velocity": boundary_parts["teacher_velocity"],
+                        "boundary_target": boundary_parts["target"],
+                    }
+                )
+            result["parts"] = parts
         return result
+
+    def _teacher_boundary_loss(self, x0, noise, c, force_drop_ids):
+        """Distil the teacher's instantaneous velocity into g at zero interval.
+
+        Our time ``tau`` (noise at 1, data at 0) maps to the teacher time
+        ``t_teacher = 1 - tau`` (noise at 0, data at 1).  With that mapping
+        ``dz/dtau = -dx/dt_teacher``, so the boundary target for the internal
+        mean velocity is the negated teacher velocity.
+        """
+        if self.teacher_net is None:
+            raise ValueError("teacher boundary loss requires a teacher network")
+        if not hasattr(self.student, "_forward_mean_velocity"):
+            raise ValueError(
+                "teacher boundary loss requires an SMDiT-style student exposing "
+                "_forward_mean_velocity"
+            )
+        batch_size = x0.shape[0]
+        tau = torch.rand(batch_size, device=x0.device)
+        tau_view = _broadcast_time(tau, x0)
+        z_tau = (1.0 - tau_view) * x0 + tau_view * noise
+        teacher_time = 1.0 - tau
+
+        with torch.no_grad():
+            if self.use_cond and c is not None and self.teacher_cfg_scale != 1.0:
+                teacher_velocity = self.teacher_net.forward_with_cfg(
+                    z_tau, teacher_time, c, self.teacher_cfg_scale
+                )
+            else:
+                teacher_velocity = self.teacher_net(z_tau, teacher_time, c)
+
+        student_kwargs = (
+            {"force_drop_ids": force_drop_ids}
+            if force_drop_ids is not None
+            else {}
+        )
+        g_pred = self.student._forward_mean_velocity(
+            z_tau, tau, tau, c, **student_kwargs
+        )
+        target = -teacher_velocity
+        loss = _mse(g_pred, target)
+        return {
+            "loss": loss,
+            "tau": tau,
+            "z": z_tau,
+            "g_pred": g_pred,
+            "teacher_velocity": teacher_velocity,
+            "target": target,
+        }
 
     def forward(self, x0: torch.Tensor, c: torch.Tensor | None = None):
         result = self.compute_losses(x0, c=c)

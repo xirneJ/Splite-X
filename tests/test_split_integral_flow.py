@@ -946,15 +946,114 @@ class ExperimentConfigTests(unittest.TestCase):
             "configs/experiments/cifar_teacher.yaml",
             "configs/experiments/cifar_meanflow.yaml",
             "configs/experiments/cifar_integral.yaml",
+            "configs/experiments/cifar_integral_teacher.yaml",
             "configs/experiments/mnist_teacher.yaml",
             "configs/experiments/mnist_meanflow.yaml",
             "configs/experiments/mnist_integral.yaml",
+            "configs/experiments/mnist_integral_teacher.yaml",
             "configs/smoke/teacher_cpu.yaml",
             "configs/smoke/baseline_cpu.yaml",
+            "configs/smoke/integral_cpu.yaml",
+            "configs/smoke/integral_teacher_cpu.yaml",
         ):
             config = load_experiment_config(path)
             self.assertIn(config["role"], ("student", "teacher"))
             self.assertGreater(config["train"]["n_steps"], 0)
+
+    def test_teacher_boundary_requires_a_teacher_checkpoint(self):
+        with self.assertRaises(ValueError):
+            load_experiment_config(
+                "configs/smoke/integral_cpu.yaml",
+                {"method.use_teacher_boundary": True},
+            )
+
+
+class IntegralTeacherBoundaryTests(unittest.TestCase):
+    def make(self):
+        torch.manual_seed(300)
+        net = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.0,
+            num_classes=None,
+            learn_sigma=False,
+            output_mode="integral",
+        )
+        teacher = FakeVelocityTeacher(value=0.5)
+        trainer = SplitIntegralFlow(
+            student_net=net,
+            device="cpu",
+            channels=1,
+            image_size=4,
+            num_classes=None,
+            teacher_net=teacher,
+            teacher_cfg_scale=1.0,
+            use_teacher_boundary=True,
+            teacher_boundary_weight=2.0,
+        )
+        return net, teacher, trainer
+
+    def test_boundary_loss_regresses_negated_teacher_velocity(self):
+        net, teacher, trainer = self.make()
+        x0 = torch.rand(3, 1, 4, 4) * 2.0 - 1.0
+        noise = torch.randn_like(x0)
+
+        trainer.use_teacher_boundary = False
+        torch.manual_seed(301)
+        base_loss = trainer.compute_losses(x0, noise=noise)["loss"]
+
+        trainer.use_teacher_boundary = True
+        torch.manual_seed(301)
+        result = trainer.compute_losses(x0, noise=noise, return_parts=True)
+        parts = result["parts"]
+
+        self.assertTrue(
+            torch.allclose(parts["boundary_target"], -parts["boundary_teacher_velocity"])
+        )
+        expected_boundary = torch.nn.functional.mse_loss(
+            parts["boundary_g_pred"].float(), parts["boundary_target"].float()
+        )
+        self.assertAlmostEqual(
+            float(result["loss_boundary"]), float(expected_boundary), places=6
+        )
+        self.assertTrue(
+            torch.allclose(result["loss"], base_loss + 2.0 * expected_boundary, atol=1e-6)
+        )
+
+        result["loss"].backward()
+        self.assertIsNotNone(net.final_layer.linear.weight.grad)
+        self.assertIsNone(teacher.bias.grad)
+        self.assertIn("loss_boundary", result)
+
+    def test_boundary_loss_requires_a_teacher(self):
+        torch.manual_seed(302)
+        net = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.0,
+            num_classes=None,
+            learn_sigma=False,
+            output_mode="integral",
+        )
+        with self.assertRaises(ValueError):
+            SplitIntegralFlow(
+                student_net=net,
+                device="cpu",
+                channels=1,
+                image_size=4,
+                num_classes=None,
+                use_teacher_boundary=True,
+            )
 
 
 class TrainerSmokeTests(unittest.TestCase):

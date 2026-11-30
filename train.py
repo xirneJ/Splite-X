@@ -187,13 +187,18 @@ def build_student_and_objective(config: dict, device: torch.device):
         teacher_checkpoint_path = (
             resolve_project_path(teacher_checkpoint) if teacher_checkpoint else None
         )
-        if method.get("init_from_teacher"):
+        use_teacher_boundary = bool(method.get("use_teacher_boundary", False))
+        need_teacher = bool(method.get("init_from_teacher")) or use_teacher_boundary
+        teacher = None
+        if need_teacher:
             if teacher_checkpoint_path is None or not teacher_checkpoint_path.is_file():
                 raise FileNotFoundError(
-                    "method.init_from_teacher requires an existing "
-                    f"method.teacher_checkpoint, got {teacher_checkpoint!r}"
+                    "method.init_from_teacher / method.use_teacher_boundary "
+                    "require an existing method.teacher_checkpoint, got "
+                    f"{teacher_checkpoint!r}"
                 )
             teacher = load_teacher_model(teacher_checkpoint_path, device=device)
+        if method.get("init_from_teacher"):
             student = create_student_from_teacher(
                 teacher,
                 class_dropout_prob=float(model_config["class_dropout_prob"]),
@@ -210,6 +215,13 @@ def build_student_and_objective(config: dict, device: torch.device):
             num_classes=num_classes,
             loss_weights=method["loss_weights"],
             min_time_gap=float(method["min_time_gap"]),
+            teacher_net=teacher if use_teacher_boundary else None,
+            teacher_cfg_scale=float(method.get("teacher_cfg_scale", 1.0)),
+            use_teacher_boundary=use_teacher_boundary,
+            teacher_boundary_weight=float(method.get("teacher_boundary_weight", 1.0)),
+            teacher_boundary_sigma_min=float(
+                method.get("teacher_boundary_sigma_min", 1e-6)
+            ),
         )
         return student, objective, INTEGRAL_MODEL_TYPE
 

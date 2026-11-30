@@ -69,6 +69,10 @@ METHOD_DEFAULTS = {
     "use_immiscible": False,
     # Optional warm start from the teacher checkpoint.
     "init_from_teacher": False,
+    # Optional SplitMeanFlow-style teacher boundary distillation (integral only).
+    "use_teacher_boundary": False,
+    "teacher_boundary_weight": 1.0,
+    "teacher_boundary_sigma_min": 1.0e-6,
 }
 
 TEACHER_DEFAULTS = {
@@ -257,6 +261,11 @@ def _validate(config: dict) -> None:
         if not 0.0 <= float(method.get("flow_ratio", 0.5)) <= 1.0:
             raise ValueError("method.flow_ratio must be in [0, 1]")
         method.setdefault("teacher_checkpoint", None)
+    if method_name == "split_integral" and bool(method.get("use_teacher_boundary")):
+        if not method.get("teacher_checkpoint"):
+            raise ValueError(
+                "method.use_teacher_boundary requires method.teacher_checkpoint"
+            )
 
 
 def load_experiment_config(path, overrides: dict | None = None) -> dict:

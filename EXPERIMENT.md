@@ -12,13 +12,20 @@
 
 | 组 | 配置 | 网络输出 | 需要 teacher | loss |
 | --- | --- | --- | --- | --- |
-| A 基线 | `cifar_meanflow.yaml` | 平均速度 u | 是 | 教师蒸馏 + 区间一致性 |
-| B 新方法 | `cifar_integral.yaml` | 区间积分 I | 否 | 三支积分 MSE |
+| A 速度基线 | `cifar_meanflow.yaml` | 平均速度 u | 是 | 教师蒸馏 + 区间一致性 |
+| B 积分（无 teacher） | `cifar_integral.yaml` | 区间积分 I | 否 | 三支积分 MSE |
+| C 积分 + teacher | `cifar_integral_teacher.yaml` | 区间积分 I | 是 | 三支积分 MSE + 教师边界 |
 | T 教师 | `cifar_teacher.yaml` | 瞬时速度 v | — | rectified flow（标准速度回归） |
 
-**主指标**：FID（1 步为主，2/4/8 步为辅）× CFG scale。次要指标：
-训练 loss 曲线、1 步样本人工检查、参数量/训练耗时（B 不需要 teacher 训练，
-所以在「总训练成本」上应更省）。
+**关键对照是 A vs C**：两者用同一个 teacher、同一份数据和预算，只有学生输出
+参数化（速度 vs 区间积分）不同，用来回答「积分参数化本身是否更好」。
+B vs A 则是「去掉 teacher 的完整方法对比」。MNIST 预实验显示：没有 teacher 时
+积分法只能学到条件均值场（1 步分类准确率 ~0.3），因此正式对照以 A vs C 为准，
+B 作为「无 teacher 代价」的补充证据。
+
+**主指标**：FID（1 步为主，2/4/8 步为辅）× CFG scale；MNIST 上额外看
+条件分类准确率（`mnist_digit_eval.py`）。次要指标：训练 loss 曲线、
+1 步样本人工检查、参数量/训练耗时。
 
 > 单卡已实测通过：CPU 冒烟、MNIST/CIFAR 配置加载、单进程训练、断点续训、
 > checkpoint→采样→FID 全链路。多卡 `torchrun` 的梯度 all-reduce 为常规实现，
@@ -71,28 +78,37 @@ evaluate 打印 `generated (8, 3, 8, 8)` 并写出 json。
 
 ```bash
 python train.py --config configs/experiments/mnist_teacher.yaml
-python train.py --config configs/experiments/mnist_meanflow.yaml   # 依赖上一步 teacher
-python train.py --config configs/experiments/mnist_integral.yaml
+python train.py --config configs/experiments/mnist_meanflow.yaml        # A，依赖 teacher
+python train.py --config configs/experiments/mnist_integral.yaml        # B，无 teacher
+python train.py --config configs/experiments/mnist_integral_teacher.yaml # C，积分+teacher
+# 可选：无 teacher 的速度一致性（隔离参数化 vs teacher 效应）
+python train.py --config configs/experiments/mnist_meanflow.yaml \
+  --set name=mnist_velocity_noteacher \
+  --set paths.output_dir=runs/mnist_velocity_noteacher \
+  --set method.flow_ratio=0.0
 ```
 
-训练中每 2500 步会写 `runs/mnist_integral/samples/`，先人工看
-`*_ema_1step.png` 是否出现可辨认数字。
+训练中每 2500 步会写 `runs/<name>/samples/`，先人工看 `*_ema_1step.png`
+是否出现可辨认数字。
 
-评估（MNIST 的 FID 是把 28×28 放大到 Inception 输入，只用于**相对比较**）：
+评估（MNIST 的 FID 只用于**相对比较**；条件准确率更有区分度）：
 
 ```bash
 python evaluate.py \
   --checkpoint runs/mnist_meanflow/checkpoints/final.pth \
                runs/mnist_integral/checkpoints/final.pth \
+               runs/mnist_integral_teacher/checkpoints/final.pth \
   --num-samples 10000 --steps 1 2 4 --cfg-scales 1.0 2.0
+python mnist_digit_eval.py --checkpoints runs/mnist_meanflow/checkpoints/final.pth \
+  runs/mnist_integral/checkpoints/final.pth \
+  runs/mnist_integral_teacher/checkpoints/final.pth --steps 1 4 --cfg-scales 1.0 2.0
 ```
 
 **决策门**：
 
-- 若 integral 的 1 步样本明显是噪声/糊成一团，而 meanflow 正常：停下来，
-  把 `runs/mnist_integral/metrics.jsonl` 和 1 步样本图发回，先排查
-  loss 权重 / `min_time_gap` / 学习率，不要直接上 CIFAR。
-- 若两者都正常：进入 Tier 2。
+- 若 B（无 teacher）1 步分类准确率明显低于 A：这是预期的「无 teacher 代价」，
+  以 A vs C 作为参数化对照；若 C 追平/超过 A，说明积分参数化有效。
+- 若 C 也明显低于 A：先排查实现，不要直接上 CIFAR。
 
 ## 4. Tier 2：CIFAR-10 主实验（约 12–20 GPU 小时，单卡 24GB 量级）
 
@@ -102,17 +118,20 @@ python evaluate.py \
 # 1) 教师：200k 步（原仓库是 400k；teacher 只需足够好，可后续 --resume 续训）
 python train.py --config configs/experiments/cifar_teacher.yaml
 
-# 2) 基线：100k 步
+# 2) 速度基线 A：100k 步
 python train.py --config configs/experiments/cifar_meanflow.yaml
 
-# 3) 新方法：100k 步
+# 3) 积分（无 teacher）B：100k 步
 python train.py --config configs/experiments/cifar_integral.yaml
+
+# 4) 积分 + teacher C：100k 步（关键对照，与 A 同 teacher）
+python train.py --config configs/experiments/cifar_integral_teacher.yaml
 ```
 
 预估（单卡 24GB，实际以日志里的 `seconds` 字段为准）：
-teacher ≈ 2–4 h；meanflow/integral 每步要做 3 次前向/反向，≈ 6–10 h。
-如果时间紧，把三组的 `train.n_steps` 同步降到 50000（`--set train.n_steps=50000`），
-保持 A/B 一致即可。
+teacher ≈ 2–4 h；A/B 每步 3 次前向/反向 ≈ 6–10 h；C 多一次 teacher 前向 ≈ 8–13 h。
+如果时间紧，把四组的 `train.n_steps` 同步降到 50000（`--set train.n_steps=50000`），
+保持 A/B/C 一致即可（可先只跑 A 和 C）。
 
 评估（每条命令会写 `<checkpoint 同目录>/eval_fid.json`）：
 
@@ -121,13 +140,17 @@ python evaluate.py \
   --checkpoint runs/cifar_teacher/checkpoints/final.pth \
                runs/cifar_meanflow/checkpoints/final.pth \
                runs/cifar_integral/checkpoints/final.pth \
+               runs/cifar_integral_teacher/checkpoints/final.pth \
   --num-samples 10000 --steps 1 2 4 8 --cfg-scales 1.0 2.0 3.0
 ```
 
 正式数字建议 `--num-samples 50000`（更慢，但与论文可比）。
 
-**决策门**：看 `eval_fid.json` 里 `cifar_integral` 的 `1step_cfg*` 是否不差于
-`cifar_meanflow`。若明显更差，先保留全部产物发回，再决定调参 / 换消融。
+**决策门**：看 `eval_fid.json` 里 C（`cifar_integral_teacher`）的 `1step_cfg*`
+是否不差于 A（`cifar_meanflow`）；同时对比 B（无 teacher）作为「teacher 必要性」
+的证据。若 C 明显更差，先保留全部产物发回，再决定调参 / 换消融。
+
+C 组在 A/B 之上多一次 teacher 前向（no_grad），单步耗时约为 B 的 1.3 倍。
 
 ## 5. 可选消融（预算允许时）
 

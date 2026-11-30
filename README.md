@@ -76,6 +76,15 @@ consistency: u(z_t, r, t) ~= sg[(1 - lambda) u(z_s, r, s) + lambda u(z_t, s, t)]
 `flow_ratio` selects the branch per training step. The baseline needs a trained
 velocity teacher (`role=teacher`), while the integral method does not.
 
+The integral student can optionally use the *same* teacher boundary
+distillation (`method.use_teacher_boundary: true` with `method.teacher_checkpoint`,
+see `configs/experiments/*_integral_teacher.yaml`). At the zero interval the
+internal mean velocity is the instantaneous velocity, so the teacher velocity
+(negated and time-flipped into this repository's convention) supervises
+`g(z_t, t, t)`; the integral losses then propagate that signal to other
+intervals. This is the controlled comparison that isolates the output
+parameterization from the teacher.
+
 ## Sampling
 
 One step (integral method):
