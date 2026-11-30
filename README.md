@@ -115,6 +115,22 @@ mnist_teacher.yaml    mnist_meanflow.yaml    mnist_integral.yaml
 (no dataset download). Every config exposes `role`, `dataset`, `model`,
 `method`, `train` and `paths`; see `EXPERIMENT.md` for the full runbook.
 
+## Data and paths
+
+All inputs and outputs are anchored to the **project root**, regardless of the
+working directory a command is launched from:
+
+```text
+data/                    # downloaded datasets (dataset.root)
+runs/<name>/             # config, metrics.jsonl, samples/, checkpoints/
+fid_stats/              # cached real-dataset Inception statistics
+.cache/                 # torch hub / Hugging Face / XDG caches (Inception weights)
+```
+
+Relative paths in configs and CLI options are resolved against the repository
+root; absolute paths are used as-is. All of these directories are git-ignored,
+so a `git pull` never touches the data.
+
 ## Environment
 
 ```bash

@@ -35,11 +35,15 @@ conda activate splitmeanflow
 
 注意：
 
-- 数据集默认下载到 `./data`（`dataset.root` 可改绝对路径，如 `/data`）。
-- 所有产物写到 `runs/<name>/`，checkpoint 在 `runs/<name>/checkpoints/`。
+- **所有数据/产物都固定在项目根目录下**，与你在哪个目录执行命令无关：
+  - 数据集 → `data/`（`dataset.root`，首次运行自动下载 CIFAR-10/MNIST）
+  - run 产物 → `runs/<name>/`（配置、`metrics.jsonl`、`samples/`、`checkpoints/`）
+  - FID 真实数据统计 → `fid_stats/`
+  - Inception/torch hub 等模型缓存 → `.cache/`（不会写到 `~/.cache`）
+  - 相对路径按仓库根目录解析；以上目录都在 `.gitignore` 里，`git pull` 不会覆盖数据。
 - GPU 显存不够时先降 `dataset.batch_size`（如 128→64），不要降模型深度，
   否则 A/B 对照不公平；两组必须用同一 batch。
-- `train.amp_dtype` 默认 `bf16`（A100/4090/3090 都支持；T4/2080 等不支持
+- `train.amp_dtype` 默认 `bf16`（A100/4090/5090/3090 都支持；T4/2080 等不支持
   bf16 的卡改成 `fp16`）。
 
 ## 2. Tier 0：CPU 冒烟（10 分钟，无需下载数据）

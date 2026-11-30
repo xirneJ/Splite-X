@@ -28,6 +28,7 @@ from torch.nn.utils import clip_grad_norm_
 from torchvision.utils import make_grid, save_image
 
 from nn_utils import model_state_dict, unwrap_model
+from paths_utils import resolve_project_path
 
 # --------------------------------------------------------------------------- #
 # Basic helpers.
@@ -232,8 +233,9 @@ class Trainer:
         train_config = config["train"]
         self.train_config = train_config
         self.n_steps = int(train_config["n_steps"])
-        self.output_dir = Path(config["paths"]["output_dir"])
-        self.checkpoint_dir = Path(config["paths"]["checkpoint_dir"])
+        # Outputs are always anchored to the project root, never to os.getcwd().
+        self.output_dir = resolve_project_path(config["paths"]["output_dir"])
+        self.checkpoint_dir = resolve_project_path(config["paths"]["checkpoint_dir"])
         self.num_classes = config["dataset"].get("num_classes")
 
         amp_name = train_config.get("amp_dtype", "bf16")

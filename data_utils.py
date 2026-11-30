@@ -7,6 +7,8 @@ from torch.utils.data import DataLoader, DistributedSampler, TensorDataset
 from torchvision import datasets
 from torchvision import transforms as T
 
+from paths_utils import resolve_project_path
+
 DATASET_DEFAULTS = {
     "cifar10": {
         "image_size": 32,
@@ -62,7 +64,9 @@ def build_transform(dataset_config: dict, train: bool):
 
 def build_dataset(dataset_config: dict, train: bool = True):
     name = dataset_config["name"]
-    root = dataset_config["root"]
+    # Dataset files always live under the project root (or at an absolute path
+    # explicitly provided by the user).
+    root = str(resolve_project_path(dataset_config["root"]))
     download = bool(dataset_config.get("download", True))
     transform = build_transform(dataset_config, train)
     if name == "cifar10":

@@ -32,7 +32,6 @@ from __future__ import annotations
 import argparse
 import sys
 from copy import deepcopy
-from pathlib import Path
 
 import torch
 import yaml
@@ -44,6 +43,7 @@ from baseline_splitmeanflow import (
 from config_utils import load_experiment_config
 from data_utils import build_dataloader
 from dit import SMDiT
+from paths_utils import ensure_project_caches, resolve_project_path
 from splitmeanflow import SplitIntegralFlow, create_student_from_teacher
 from teacher import (
     TEACHER_MODEL_TYPE,
@@ -184,13 +184,16 @@ def build_student_and_objective(config: dict, device: torch.device):
 
     if method_name == "split_integral":
         teacher_checkpoint = method.get("teacher_checkpoint")
+        teacher_checkpoint_path = (
+            resolve_project_path(teacher_checkpoint) if teacher_checkpoint else None
+        )
         if method.get("init_from_teacher"):
-            if not teacher_checkpoint or not Path(teacher_checkpoint).is_file():
+            if teacher_checkpoint_path is None or not teacher_checkpoint_path.is_file():
                 raise FileNotFoundError(
                     "method.init_from_teacher requires an existing "
                     f"method.teacher_checkpoint, got {teacher_checkpoint!r}"
                 )
-            teacher = load_teacher_model(teacher_checkpoint, device=device)
+            teacher = load_teacher_model(teacher_checkpoint_path, device=device)
             student = create_student_from_teacher(
                 teacher,
                 class_dropout_prob=float(model_config["class_dropout_prob"]),
@@ -212,13 +215,16 @@ def build_student_and_objective(config: dict, device: torch.device):
 
     if method_name == "split_meanflow":
         teacher_checkpoint = method.get("teacher_checkpoint")
-        if not teacher_checkpoint or not Path(teacher_checkpoint).is_file():
+        teacher_checkpoint_path = (
+            resolve_project_path(teacher_checkpoint) if teacher_checkpoint else None
+        )
+        if teacher_checkpoint_path is None or not teacher_checkpoint_path.is_file():
             raise FileNotFoundError(
                 "method.name=split_meanflow requires a trained velocity teacher; "
                 f"method.teacher_checkpoint was {teacher_checkpoint!r}. "
                 "Train one first with role=teacher."
             )
-        teacher = load_teacher_model(teacher_checkpoint, device=device)
+        teacher = load_teacher_model(teacher_checkpoint_path, device=device)
         if method.get("init_from_teacher"):
             student = create_baseline_student_from_teacher(
                 teacher,
@@ -371,6 +377,8 @@ def build_checkpoint_meta(
 # Main.
 # --------------------------------------------------------------------------- #
 def main(argv=None) -> int:
+    # Keep torch/HF/XDG caches inside the project directory.
+    ensure_project_caches()
     args = parse_args(argv)
     overrides = parse_set_overrides(args.overrides)
     if args.data_root is not None:

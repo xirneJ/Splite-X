@@ -37,6 +37,7 @@ from checkpoint_utils import (
 from data_utils import build_dataset, to_unit_interval
 from dit import DiT, SMDiT
 from model import RectifiedFlow
+from paths_utils import ensure_project_caches, resolve_project_path
 from splitmeanflow import SplitIntegralFlow
 
 
@@ -63,6 +64,8 @@ def dataset_config_from_checkpoint(
         }
     if data_root is not None:
         dataset_config["root"] = data_root
+    # Real-dataset files are anchored to the project root, like training data.
+    dataset_config["root"] = str(resolve_project_path(dataset_config["root"]))
     dataset_config["batch_size"] = int(batch_size)
     dataset_config["num_workers"] = int(num_workers)
     dataset_config["horizontal_flip"] = False
@@ -342,16 +345,23 @@ def parse_args(argv=None):
 
 
 def main(argv=None) -> int:
+    ensure_project_caches()
     args = parse_args(argv)
     device = torch.device(args.device) if args.device else torch.device(
         "cuda" if torch.cuda.is_available() else "cpu"
     )
-    stats_dir = Path(args.stats_dir)
-    output_path = Path(args.output) if args.output else Path(args.checkpoint[0]).parent / "eval_fid.json"
+    stats_dir = resolve_project_path(args.stats_dir)
+    first_checkpoint = resolve_project_path(args.checkpoint[0])
+    output_path = (
+        resolve_project_path(args.output)
+        if args.output
+        else first_checkpoint.parent / "eval_fid.json"
+    )
     inception = None if args.no_fid else build_inception(device, args.inception_dim)
 
     results = []
-    for checkpoint_path in args.checkpoint:
+    for raw_checkpoint in args.checkpoint:
+        checkpoint_path = resolve_project_path(raw_checkpoint)
         evaluator = build_evaluator(checkpoint_path, device)
         arch = evaluator["arch"]
         dataset_config = evaluator["dataset_config"]

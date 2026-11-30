@@ -31,6 +31,7 @@ from checkpoint_utils import (
     checkpoint_state_dict,
 )
 from dit import SMDiT
+from paths_utils import ensure_project_caches, resolve_project_path
 from splitmeanflow import SplitIntegralFlow
 
 
@@ -275,6 +276,10 @@ def main():
                         help="What to generate")
 
     args = parser.parse_args()
+    ensure_project_caches()
+    # Keep checkpoints and generated images under the project root.
+    args.checkpoint = str(resolve_project_path(args.checkpoint))
+    args.output_dir = str(resolve_project_path(args.output_dir))
     model = DiTInference(args.checkpoint, device=args.device)
     os.makedirs(args.output_dir, exist_ok=True)
 

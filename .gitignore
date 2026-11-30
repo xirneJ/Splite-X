@@ -5,11 +5,12 @@ __pycache__/
 *.pyc
 .ruff_cache/
 
-# Datasets and run outputs.
+# Datasets, run outputs and third-party model caches (all under the project root).
 data/
 runs/
 outputs/
 fid_stats/
+.cache/
 *.pth
 *.log
 

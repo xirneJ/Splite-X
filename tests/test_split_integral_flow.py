@@ -1124,5 +1124,84 @@ class CheckpointMetadataTests(unittest.TestCase):
         self.assertEqual(TEACHER_MODEL_TYPE, "teacher_flow")
 
 
+class ProjectPathTests(unittest.TestCase):
+    def test_relative_paths_resolve_under_the_project_root(self):
+        from paths_utils import PROJECT_ROOT, resolve_project_path
+
+        self.assertEqual(
+            resolve_project_path("data"), (PROJECT_ROOT / "data").resolve()
+        )
+        self.assertEqual(
+            resolve_project_path("runs/experiment"),
+            (PROJECT_ROOT / "runs" / "experiment").resolve(),
+        )
+        absolute = str((PROJECT_ROOT / "absolute_probe").resolve())
+        self.assertEqual(str(resolve_project_path(absolute)), absolute)
+
+    def test_project_caches_are_redirected_inside_the_project(self):
+        from paths_utils import CACHE_ROOT, PROJECT_ROOT, ensure_project_caches
+
+        saved = {key: os.environ.pop(key, None) for key in ("TORCH_HOME", "HF_HOME", "XDG_CACHE_HOME")}
+        try:
+            cache_root = ensure_project_caches()
+            self.assertTrue(str(cache_root).startswith(str(PROJECT_ROOT)))
+            self.assertEqual(cache_root, CACHE_ROOT)
+            self.assertTrue(os.environ["TORCH_HOME"].startswith(str(CACHE_ROOT)))
+            self.assertTrue(os.environ["HF_HOME"].startswith(str(CACHE_ROOT)))
+            self.assertTrue(os.environ["XDG_CACHE_HOME"].startswith(str(CACHE_ROOT)))
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_trainer_anchors_relative_directories_to_the_project_root(self):
+        torch.manual_seed(210)
+        config = load_experiment_config("configs/smoke/integral_cpu.yaml")
+        net = SMDiT(
+            input_size=8,
+            patch_size=2,
+            in_channels=3,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.0,
+            num_classes=None,
+            learn_sigma=False,
+            output_mode="integral",
+        )
+        objective = SplitIntegralFlow(
+            student_net=net,
+            device="cpu",
+            channels=3,
+            image_size=8,
+            num_classes=None,
+        )
+        ema_model = deepcopy(net)
+        requires_grad(ema_model, False)
+        dataloader, _ = build_dataloader(config["dataset"], train=True)
+        trainer = Trainer(
+            config=config,
+            model=net,
+            ema_model=ema_model,
+            objective=objective,
+            dataloader=dataloader,
+            device="cpu",
+        )
+        from paths_utils import resolve_project_path
+
+        self.assertTrue(trainer.output_dir.is_absolute())
+        self.assertTrue(trainer.checkpoint_dir.is_absolute())
+        self.assertEqual(
+            trainer.output_dir, resolve_project_path(config["paths"]["output_dir"])
+        )
+        self.assertEqual(
+            trainer.checkpoint_dir,
+            resolve_project_path(config["paths"]["checkpoint_dir"]),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
