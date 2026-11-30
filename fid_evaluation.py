@@ -101,7 +101,12 @@ class FIDEvaluation:
             f"Stacking Inception features for {self.n_samples} generated samples."
         )
         for batch in tqdm(batches):
-            fake_samples = self.sampler.sample(batch_size=batch, cfg_scale=cfg_scale, sample_steps=sample_steps)
+            fake_samples = self.sampler.sample(
+                batch_size=batch,
+                cfg_scale=cfg_scale,
+                num_steps=sample_steps,
+            )
+            fake_samples = ((fake_samples + 1.0) * 0.5).clamp(0.0, 1.0)
             fake_features = self.calculate_inception_features(fake_samples)
             stacked_fake_features.append(fake_features)
         stacked_fake_features = torch.cat(stacked_fake_features, dim=0).cpu().numpy()

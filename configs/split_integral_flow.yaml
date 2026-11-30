@@ -1,0 +1,9 @@
+# Split-Integral Flow objective.
+# Every loss is an MSE over the external interval integral I_theta, not over g_theta.
+loss_weights:
+  global: 1.0
+  first: 1.0
+  second: 1.0
+
+# Keeps r < s < t numerically strict while covering the ordered simplex.
+min_time_gap: 1.0e-4

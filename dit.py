@@ -1,11 +1,12 @@
+import math
+
+import numpy as np
 import torch
 import torch.nn as nn
-import numpy as np
-import math
-from timm.models.vision_transformer import PatchEmbed, Mlp
-from timm.models.vision_transformer import Attention
 import torch.nn.functional as F
-from einops import repeat, pack, unpack, rearrange
+from timm.models.vision_transformer import Attention, Mlp, PatchEmbed
+
+from integral_utils import mean_velocity_to_integral
 
 
 def modulate(x, scale, shift):
@@ -87,10 +88,12 @@ class IntervalTimestepEmbedder(nn.Module):
         return interval_emb
 
 class LabelEmbedder(nn.Module):
-    def __init__(self, num_classes, dim, dropout_prob):
+    def __init__(self, num_classes, dim, dropout_prob, use_cfg_embedding=None):
         super().__init__()
-        use_cfg_embedding = dropout_prob > 0
-        self.embedding = nn.Embedding(num_classes + use_cfg_embedding, dim)
+        if use_cfg_embedding is None:
+            use_cfg_embedding = dropout_prob > 0
+        self.use_cfg_embedding = use_cfg_embedding
+        self.embedding = nn.Embedding(num_classes + int(use_cfg_embedding), dim)
         self.num_classes = num_classes
         self.dropout_prob = dropout_prob
 
@@ -187,7 +190,11 @@ class DiT(nn.Module):
         self.t_embedder = TimestepEmbedder(dim)
         
         self.use_cond = num_classes is not None
-        self.y_embedder = LabelEmbedder(num_classes, dim, class_dropout_prob) if self.use_cond else None
+        self.y_embedder = (
+            LabelEmbedder(num_classes, dim, class_dropout_prob)
+            if self.use_cond
+            else None
+        )
         
         num_patches = self.x_embedder.num_patches
         # Will use fixed sin-cos embedding:
@@ -304,6 +311,7 @@ class SMDiT(nn.Module):
         num_classes=1000,
         learn_sigma=True,
         interval_mode=True,  # New parameter to enable interval mode
+        use_cfg_embedding=True,
     ):
         super().__init__()
         self.learn_sigma = learn_sigma
@@ -320,7 +328,16 @@ class SMDiT(nn.Module):
         self.t_embedder = IntervalTimestepEmbedder(dim)
         
         self.use_cond = num_classes is not None
-        self.y_embedder = LabelEmbedder(num_classes, dim, class_dropout_prob) if self.use_cond else None
+        self.y_embedder = (
+            LabelEmbedder(
+                num_classes,
+                dim,
+                class_dropout_prob,
+                use_cfg_embedding=use_cfg_embedding,
+            )
+            if self.use_cond
+            else None
+        )
         
         num_patches = self.x_embedder.num_patches
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, dim), requires_grad=False)
@@ -388,37 +405,44 @@ class SMDiT(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
-    def forward(self, x, r_or_t, t=None, y=None):
+    def forward_raw(self, x, r_or_t, t=None, y=None):
         """
-        Forward pass of DiT with flexible timestep handling.
-        
+        Predict the network's internal mean velocity g_theta(z_t, r, t).
+
         Args:
             x: (N, C, H, W) tensor of spatial inputs
-            r_or_t: In single mode, this is t. In interval mode, this is r.
-            t: In single mode, this is None. In interval mode, this is t.
+            r_or_t: Interval start r.
+            t: Interval end t.
             y: (N,) tensor of class labels
         """
         # Patch embedding
         x = self.x_embedder(x) + self.pos_embed
-        
-        # Time embedding (handles both single and interval modes)
+
+        # Time embedding for the interval [r, t].
         t_emb = self.t_embedder(r_or_t, t)
-        
+
         # Class embedding
         if self.use_cond and y is not None:
             y_emb = self.y_embedder(y, self.training)
             c = t_emb + y_emb
         else:
             c = t_emb
-        
+
         # Process through transformer blocks
         for block in self.blocks:
             x = block(x, c)
-        
+
         # Final layer
         x = self.final_layer(x, c)
         x = self.unpatchify(x)
         return x
+
+    def forward(self, x, r_or_t, t=None, y=None):
+        """Return the external interval integral I_theta = (t-r) g_theta."""
+        if t is None:
+            raise ValueError("SMDiT interval mode requires both r and t")
+        mean_velocity = self.forward_raw(x, r_or_t, t, y)
+        return mean_velocity_to_integral(mean_velocity, r_or_t, t)
 
     def forward_with_cfg(self, x, r_or_t, t=None, y=None, cfg_scale=1.0):
         """

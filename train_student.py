@@ -1,17 +1,19 @@
-from dit import DiT
-from splitmeanflow import SplitMeanFlowDiT, SplitMeanFlow, create_student_from_teacher
-from model import RectifiedFlow
+import argparse
+import os
+from collections import OrderedDict
+from copy import deepcopy
+
 import torch
+import torch.optim as optim
 import torchvision
+from comet_ml import Experiment
 from torchvision import transforms as T
 from torchvision.utils import make_grid, save_image
 from tqdm import tqdm
-from copy import deepcopy
-from collections import OrderedDict
-import torch.optim as optim
-import os
-import moviepy.editor as mpy
-from comet_ml import Experiment
+
+from config_utils import DEFAULT_CONFIG_PATH, load_split_integral_config
+from dit import DiT, SMDiT
+from splitmeanflow import SplitIntegralFlow, create_student_from_teacher
 
 
 # Clean EMA functions (same as teacher)
@@ -31,22 +33,31 @@ def requires_grad(model, flag=True):
         p.requires_grad = flag
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="Train Split-Integral Flow")
+    parser.add_argument(
+        "--config",
+        default=str(DEFAULT_CONFIG_PATH),
+        help="Path to the Split-Integral Flow loss/config YAML",
+    )
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
+    config = load_split_integral_config(args.config)
+    loss_weights = config["loss_weights"]
+    min_time_gap = config["min_time_gap"]
+
     # Training configuration
     n_steps = 100000
     device = "cuda" if torch.cuda.is_available() else "cpu"
     batch_size = 128
     ema_decay = 0.9999
-    
-    # Image settings (matching teacher)
+
     image_size = 16
     image_channels = 3
-    
-    # SplitMeanFlow specific configs
-    flow_ratio = 0.7  # Higher for stability as paper suggests
-    teacher_cfg_scale = 3.0  # Fixed CFG scale for teacher guidance
-    time_sampling = "cosine"  # Match teacher
-    sigma_min = 1e-06  # Match teacher
+    num_classes = 10
     
     # Paths
     teacher_checkpoint_path = "/mnt/nvme/checkpoint/dit_direct/model_direct_final.pth"
@@ -64,12 +75,10 @@ def main():
         "n_steps": n_steps,
         "batch_size": batch_size,
         "learning_rate": 1e-4,
-        "model": "SplitMeanFlow-DiT",
-        "teacher_checkpoint": teacher_checkpoint_path,
-        "flow_ratio": flow_ratio,
-        "teacher_cfg_scale": teacher_cfg_scale,
-        "time_sampling": time_sampling,
-        "sigma_min": sigma_min,
+        "model": "Split-Integral-Flow-DiT",
+        "teacher_checkpoint_for_init_only": teacher_checkpoint_path,
+        "loss_weights": loss_weights,
+        "min_time_gap": min_time_gap,
         "ema_decay": ema_decay,
         "image_size": image_size,
         "optimizer": "Adam",
@@ -84,7 +93,8 @@ def main():
         transform=T.Compose([
             T.Resize((image_size, image_size)),
             T.RandomHorizontalFlip(),
-            T.ToTensor(),  # [0, 1]
+            T.ToTensor(),
+            T.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
         ]),
     )
     
@@ -98,42 +108,38 @@ def main():
     )
     train_dataloader = cycle(train_dataloader)
     
-    # Load teacher model
-    print("Loading teacher model...")
-    teacher_dit = DiT(
-        input_size=image_size,
-        patch_size=2,
-        in_channels=image_channels,
-        dim=384,
-        depth=12,
-        num_heads=6,
-        num_classes=10,
-        learn_sigma=False,
-        class_dropout_prob=0.1,
-    ).to(device)
-    
-    # Load teacher checkpoint
-    checkpoint = torch.load(teacher_checkpoint_path, map_location=device)
-    if 'ema' in checkpoint:
-        teacher_dit.load_state_dict(checkpoint['ema'])
-        print("Loaded teacher EMA weights")
+    # Teacher initialization is optional and never participates in the loss.
+    if os.path.exists(teacher_checkpoint_path):
+        print("Loading teacher checkpoint for compatible weight initialization...")
+        teacher_dit = DiT(
+            input_size=image_size,
+            patch_size=2,
+            in_channels=image_channels,
+            dim=384,
+            depth=12,
+            num_heads=6,
+            num_classes=num_classes,
+            learn_sigma=False,
+            class_dropout_prob=0.1,
+        ).to(device)
+        checkpoint = torch.load(teacher_checkpoint_path, map_location=device)
+        teacher_state = checkpoint['ema'] if 'ema' in checkpoint else checkpoint['model']
+        teacher_dit.load_state_dict(teacher_state)
+        student_net = create_student_from_teacher(teacher_dit).to(device)
     else:
-        teacher_dit.load_state_dict(checkpoint['model'])
-        print("Loaded teacher model weights")
-    
-    # Create teacher RectifiedFlow wrapper
-    teacher_model = RectifiedFlow(
-        net=teacher_dit,
-        device=device,
-        channels=image_channels,
-        image_size=image_size,
-        num_classes=10,
-    )
-    teacher_model.eval()
-    
-    # Create student model
-    print("Creating student model from teacher...")
-    student_net = create_student_from_teacher(teacher_dit).to(device)
+        print("Teacher checkpoint not found; training SMDiT from scratch.")
+        student_net = SMDiT(
+            input_size=image_size,
+            patch_size=2,
+            in_channels=image_channels,
+            dim=384,
+            depth=12,
+            num_heads=6,
+            num_register_tokens=0,
+            class_dropout_prob=0.1,
+            num_classes=num_classes,
+            learn_sigma=False,
+        ).to(device)
     
     # Create student EMA model (same as teacher)
     print("Creating student EMA model...")
@@ -142,32 +148,26 @@ def main():
     student_ema.eval()
     update_ema(student_ema, student_net, decay=0)  # Full copy
     
-    # Create SplitMeanFlow trainer
-    splitmeanflow = SplitMeanFlow(
+    # The same SplitIntegralFlow objective trains every branch through one model.
+    splitmeanflow = SplitIntegralFlow(
         student_net=student_net,
-        teacher_model=teacher_model,
         device=device,
         channels=image_channels,
         image_size=image_size,
-        num_classes=10,
-        flow_ratio=flow_ratio,
-        cfg_scale=teacher_cfg_scale,
-        time_sampling=time_sampling,
-        sigma_min=sigma_min,
+        num_classes=num_classes,
+        loss_weights=loss_weights,
+        min_time_gap=min_time_gap,
     )
-    
-    # Create SplitMeanFlow wrapper for EMA model (for sampling)
-    splitmeanflow_ema = SplitMeanFlow(
+
+    # EMA is an EMA of the student, not an EMA teacher.
+    splitmeanflow_ema = SplitIntegralFlow(
         student_net=student_ema,
-        teacher_model=teacher_model,
         device=device,
         channels=image_channels,
         image_size=image_size,
-        num_classes=10,
-        flow_ratio=flow_ratio,
-        cfg_scale=teacher_cfg_scale,
-        time_sampling=time_sampling,
-        sigma_min=sigma_min,
+        num_classes=num_classes,
+        loss_weights=loss_weights,
+        min_time_gap=min_time_gap,
     )
     
     # Optimizer (same as teacher)
@@ -188,7 +188,7 @@ def main():
                     cfg_scale=None  # No CFG at inference
                 )
                 
-                log_img = make_grid(samples, nrow=10)
+                log_img = make_grid((samples + 1.0) * 0.5, nrow=10)
                 img_save_path = f"/mnt/nvme/images_student/step{step}_{num_steps}step.png"
                 save_image(log_img, img_save_path)
                 
@@ -208,7 +208,7 @@ def main():
                     cfg_scale=None
                 )
                 
-                log_img_ema = make_grid(samples_ema, nrow=10)
+                log_img_ema = make_grid((samples_ema + 1.0) * 0.5, nrow=10)
                 img_save_path_ema = f"/mnt/nvme/images_student/step{step}_{num_steps}step_ema.png"
                 save_image(log_img_ema, img_save_path_ema)
                 
@@ -220,62 +220,77 @@ def main():
     
     # Training loop
     losses = []
-    boundary_losses = []
-    consistency_losses = []
-    
+    global_losses = []
+    first_losses = []
+    second_losses = []
+
     with tqdm(range(n_steps), dynamic_ncols=True) as pbar:
-        pbar.set_description("Training SplitMeanFlow")
+        pbar.set_description("Training Split-Integral Flow")
         for step in pbar:
             data = next(train_dataloader)
             optimizer.zero_grad()
-            
-            # Get images and labels
-            x1 = data[0].to(device)  # Already in [0, 1]
+
+            # Images are normalized to [-1, 1] to match the linear path.
+            x0 = data[0].to(device)
             y = data[1].to(device)
-            
-            # Forward pass with mixed precision
+
             with torch.cuda.amp.autocast(dtype=torch.bfloat16):
-                # Modified to return loss type
-                loss, loss_type = splitmeanflow(x1, y)
-            
+                loss, metrics = splitmeanflow(x0, y)
+
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(student_net.parameters(), max_norm=1.0)
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                student_net.parameters(), max_norm=1.0
+            )
             scaler.step(optimizer)
             scaler.update()
-            
-            # Update EMA
+
             update_ema(student_ema, student_net, decay=ema_decay)
-            
-            # Track losses
-            losses.append(loss.item())
-            if loss_type == "boundary":
-                boundary_losses.append(loss.item())
-            else:
-                consistency_losses.append(loss.item())
-            
-            pbar.set_postfix({"loss": loss.item(), "type": loss_type})
-            experiment.log_metric("loss", loss.item(), step=step)
-            experiment.log_metric(f"{loss_type}_loss", loss.item(), step=step)
-            
+
+            total_value = metrics["loss"].item()
+            global_value = metrics["loss_global"].item()
+            first_value = metrics["loss_first"].item()
+            second_value = metrics["loss_second"].item()
+            losses.append(total_value)
+            global_losses.append(global_value)
+            first_losses.append(first_value)
+            second_losses.append(second_value)
+
+            pbar.set_postfix(
+                {
+                    "loss": total_value,
+                    "L0": global_value,
+                    "L1": first_value,
+                    "L2": second_value,
+                    "grad": grad_norm.item(),
+                }
+            )
+            experiment.log_metric("loss", total_value, step=step)
+            experiment.log_metric("loss_global", global_value, step=step)
+            experiment.log_metric("loss_first", first_value, step=step)
+            experiment.log_metric("loss_second", second_value, step=step)
+            experiment.log_metric("grad_norm", grad_norm.item(), step=step)
+
             if step % 100 == 0:
                 avg_loss = sum(losses[-100:]) / min(100, len(losses))
                 experiment.log_metric("avg_loss_100", avg_loss, step=step)
-            
+
             if step % 2000 == 0 or step == n_steps - 1:
-                avg_loss = sum(losses) / len(losses) if losses else 0
-                avg_boundary = sum(boundary_losses) / len(boundary_losses) if boundary_losses else 0
-                avg_consistency = sum(consistency_losses) / len(consistency_losses) if consistency_losses else 0
-                
+                averages = {
+                    "loss": sum(losses) / len(losses) if losses else 0.0,
+                    "loss_global": sum(global_losses) / len(global_losses) if global_losses else 0.0,
+                    "loss_first": sum(first_losses) / len(first_losses) if first_losses else 0.0,
+                    "loss_second": sum(second_losses) / len(second_losses) if second_losses else 0.0,
+                }
                 print(f"\nStep: {step+1}/{n_steps}")
-                print(f"Average loss: {avg_loss:.4f}")
-                print(f"Boundary loss: {avg_boundary:.4f} (n={len(boundary_losses)})")
-                print(f"Consistency loss: {avg_consistency:.4f} (n={len(consistency_losses)})")
-                
+                for name, value in averages.items():
+                    print(f"{name}: {value:.6f}")
+
                 losses.clear()
-                boundary_losses.clear()
-                consistency_losses.clear()
-                
+                global_losses.clear()
+                first_losses.clear()
+                second_losses.clear()
+
                 sample_and_log_images()
             
             if step % 5000 == 0 or step == n_steps - 1:
@@ -287,13 +302,19 @@ def main():
                     "optimizer": optimizer.state_dict(),
                     "step": step,
                     "config": {
+                        "model_type": "split_integral_flow",
                         "image_size": image_size,
                         "image_channels": image_channels,
+                        "num_classes": num_classes,
+                        "patch_size": 2,
+                        "model_dim": 384,
+                        "model_depth": 12,
+                        "model_num_heads": 6,
+                        "num_register_tokens": 0,
+                        "class_dropout_prob": 0.1,
                         "ema_decay": ema_decay,
-                        "sigma_min": sigma_min,
-                        "flow_ratio": flow_ratio,
-                        "teacher_cfg_scale": teacher_cfg_scale,
-                        "time_sampling": time_sampling,
+                        "loss_weights": loss_weights,
+                        "min_time_gap": min_time_gap,
                     }
                 }
                 torch.save(state_dict, checkpoint_path)
@@ -309,13 +330,19 @@ def main():
         "model": student_net.state_dict(),
         "ema": student_ema.state_dict(),
         "config": {
+            "model_type": "split_integral_flow",
             "image_size": image_size,
             "image_channels": image_channels,
+            "num_classes": num_classes,
+            "patch_size": 2,
+            "model_dim": 384,
+            "model_depth": 12,
+            "model_num_heads": 6,
+            "num_register_tokens": 0,
+            "class_dropout_prob": 0.1,
             "ema_decay": ema_decay,
-            "sigma_min": sigma_min,
-            "flow_ratio": flow_ratio,
-            "teacher_cfg_scale": teacher_cfg_scale,
-            "time_sampling": time_sampling,
+            "loss_weights": loss_weights,
+            "min_time_gap": min_time_gap,
         }
     }
     torch.save(state_dict, checkpoint_path)

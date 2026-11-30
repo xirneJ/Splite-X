@@ -1,69 +1,75 @@
-import torch
-import torch.nn.functional as F
-from torchvision.utils import make_grid, save_image
-from dit import DiT
-from model import RectifiedFlow
-import os
 import argparse
-from tqdm import tqdm
+import os
+
 import numpy as np
+import torch
 from PIL import Image
+from torchvision.utils import make_grid, save_image
+
+from dit import SMDiT
+from splitmeanflow import SplitIntegralFlow
 
 
 class DiTInference:
     def __init__(self, checkpoint_path, device='cuda'):
         self.device = device
-        
-        # Load checkpoint
+
         print(f"Loading checkpoint from {checkpoint_path}...")
         checkpoint = torch.load(checkpoint_path, map_location=device)
-        
-        # Extract config
+
         config = checkpoint.get('config', {})
+        model_type = config.get('model_type', 'split_integral_flow')
+        if model_type != 'split_integral_flow':
+            raise ValueError(
+                f"Unsupported checkpoint model_type={model_type!r}; "
+                "expected 'split_integral_flow'"
+            )
+
         self.image_size = config.get('image_size', 64)
         self.image_channels = config.get('image_channels', 3)
-        self.sigma_min = config.get('sigma_min', 1e-6)
-        
-        # Initialize DiT model
-        print("Initializing DiT model...")
-        self.model = DiT(
+        self.num_classes = config.get('num_classes', 10)
+        self.patch_size = config.get('patch_size', 2)
+        self.model_dim = config.get('model_dim', 384)
+        self.model_depth = config.get('model_depth', 12)
+        self.model_num_heads = config.get('model_num_heads', 6)
+        self.num_register_tokens = config.get('num_register_tokens', 0)
+        self.class_dropout_prob = config.get('class_dropout_prob', 0.1)
+
+        print("Initializing Split-Integral Flow SMDiT...")
+        self.model = SMDiT(
             input_size=self.image_size,
-            patch_size=2,
+            patch_size=self.patch_size,
             in_channels=self.image_channels,
-            dim=384,
-            depth=12,
-            num_heads=6,
-            num_classes=10,
+            dim=self.model_dim,
+            depth=self.model_depth,
+            num_heads=self.model_num_heads,
+            num_register_tokens=self.num_register_tokens,
+            num_classes=self.num_classes,
             learn_sigma=False,
-            class_dropout_prob=0.1,
+            class_dropout_prob=self.class_dropout_prob,
         ).to(device)
-        
-        # Load weights (prefer EMA if available)
+
         if 'ema' in checkpoint:
             print("Loading EMA weights...")
-            self.model.load_state_dict(checkpoint['ema'])
+            state_dict = checkpoint['ema']
         else:
             print("Loading model weights...")
-            self.model.load_state_dict(checkpoint['model'])
-        
+            state_dict = checkpoint['model']
+        self.model.load_state_dict(state_dict)
         self.model.eval()
-        
-        # Initialize sampler with scheduler parameters from checkpoint
-        self.sampler = RectifiedFlow(
-            self.model,
+
+        self.sampler = SplitIntegralFlow(
+            student_net=self.model,
             device=device,
             channels=self.image_channels,
             image_size=self.image_size,
-            num_classes=10,
-            use_logit_normal_cosine=config.get('timestep_sampling', 'logit_normal_cosine') == 'logit_normal_cosine',
-            logit_normal_loc=config.get('logit_normal_loc', 0.0),
-            logit_normal_scale=config.get('logit_normal_scale', 1.0),
-            timestep_min=config.get('timestep_min', 1e-8),
-            timestep_max=config.get('timestep_max', 1.0-1e-8),
+            num_classes=self.num_classes,
+            min_time_gap=config.get('min_time_gap', 1e-4),
+            cfg_scale=1.0,
         )
-        
+
         print("Model loaded successfully!")
-    
+
     @torch.no_grad()
     def sample(self, num_samples=16, class_labels=None, cfg_scale=3.0, 
                num_steps=50, seed=None):
@@ -82,8 +88,9 @@ class DiTInference:
         """
         if seed is not None:
             torch.manual_seed(seed)
-            torch.cuda.manual_seed(seed)
-        
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+
         print(f"Sampling {num_samples} images with CFG scale {cfg_scale}...")
         
         if class_labels is not None:
@@ -97,16 +104,20 @@ class DiTInference:
             
             # Ensure correct number of labels
             if len(class_labels) < num_samples:
-                class_labels = class_labels.repeat(num_samples // len(class_labels) + 1)[:num_samples]
-        
-        # Use the sampler's method
+                class_labels = class_labels.repeat(
+                    num_samples // len(class_labels) + 1
+                )
+            class_labels = class_labels[:num_samples]
+
         images = self.sampler.sample(
             batch_size=num_samples,
+            class_labels=class_labels,
+            num_steps=num_steps,
             cfg_scale=cfg_scale,
-            sample_steps=num_steps
         )
-        
-        return images
+
+        # Checkpoints and sampling operate in [-1, 1]; image utilities use [0, 1].
+        return ((images + 1.0) * 0.5).clamp(0.0, 1.0)
     
     @torch.no_grad()
     def sample_all_classes(self, samples_per_class=10, cfg_scale=3.0, 
@@ -114,16 +125,17 @@ class DiTInference:
         """Sample images for all classes (0-9)"""
         if seed is not None:
             torch.manual_seed(seed)
-            torch.cuda.manual_seed(seed)
-        
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+
         print(f"Sampling all classes with {samples_per_class} samples per class...")
         images = self.sampler.sample_each_class(
             n_per_class=samples_per_class,
+            num_steps=num_steps,
             cfg_scale=cfg_scale,
-            sample_steps=num_steps
         )
-        
-        return images
+
+        return ((images + 1.0) * 0.5).clamp(0.0, 1.0)
     
     @torch.no_grad()
     def sample_grid(self, rows=4, cols=4, cfg_scale=3.0, num_steps=50, 
@@ -149,23 +161,32 @@ class DiTInference:
         """Sample images and return the full trajectory for visualization"""
         if seed is not None:
             torch.manual_seed(seed)
-            torch.cuda.manual_seed(seed)
-        
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+
         print(f"Sampling {num_samples} trajectories with CFG scale {cfg_scale}...")
-        
+
         if class_labels is None:
-            class_labels = torch.randint(0, 10, (num_samples,), device=self.device)
+            class_labels = torch.randint(
+                0, self.num_classes, (num_samples,), device=self.device
+            )
         elif isinstance(class_labels, int):
-            class_labels = torch.full((num_samples,), class_labels, device=self.device)
-        
-        # Get samples with trajectory
+            class_labels = torch.full(
+                (num_samples,), class_labels, device=self.device
+            )
+        elif isinstance(class_labels, list):
+            class_labels = torch.tensor(class_labels, device=self.device)
+
         final_images, trajectory = self.sampler.sample(
             batch_size=num_samples,
+            class_labels=class_labels,
+            num_steps=num_steps,
             cfg_scale=cfg_scale,
-            sample_steps=num_steps,
-            return_all_steps=True
+            return_all_steps=True,
         )
-        
+
+        trajectory = ((trajectory + 1.0) * 0.5).clamp(0.0, 1.0)
+        final_images = trajectory[-1]
         return final_images, trajectory
     
     def save_samples(self, output_dir='outputs', num_samples=64, 
@@ -207,10 +228,7 @@ class DiTInference:
         trajectory_indices = [0, len(trajectory)//4, len(trajectory)//2, 3*len(trajectory)//4, -1]
         trajectory_frames = []
         for idx in trajectory_indices:
-            frame = trajectory[idx]
-            frame = (frame + 1) / 2  # Convert from [-1, 1] to [0, 1]
-            frame = frame.clamp(0, 1)
-            trajectory_frames.append(frame)
+            trajectory_frames.append(trajectory[idx].clamp(0, 1))
         
         trajectory_grid = make_grid(torch.cat(trajectory_frames, dim=0), nrow=len(trajectory_indices), normalize=False)
         save_image(trajectory_grid, os.path.join(output_dir, 'trajectory_visualization.png'))
@@ -265,6 +283,8 @@ def main():
         # Save individual images
         for i, img in enumerate(images):
             img_np = (img.permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
+            if img_np.shape[-1] == 1:
+                img_np = img_np[..., 0]
             Image.fromarray(img_np).save(
                 os.path.join(args.output_dir, f'sample_{i:04d}.png')
             )
@@ -311,9 +331,7 @@ def main():
         
         # Save trajectory frames
         for i, frame_idx in enumerate([0, len(trajectory)//4, len(trajectory)//2, 3*len(trajectory)//4, -1]):
-            frame = trajectory[frame_idx]
-            frame = (frame + 1) / 2  # Convert from [-1, 1] to [0, 1]
-            frame = frame.clamp(0, 1)
+            frame = trajectory[frame_idx].clamp(0, 1)
             frame_grid = make_grid(frame, nrow=4, normalize=False)
             save_image(frame_grid, os.path.join(args.output_dir, f'trajectory_frame_{i}.png'))
     
