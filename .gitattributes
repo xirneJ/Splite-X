@@ -1,0 +1,9 @@
+# Keep source files LF-only so the repository runs unchanged on Linux servers.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pth binary
+*.ipynb text

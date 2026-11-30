@@ -1,0 +1,51 @@
+# CPU smoke test for Split-Integral Flow (synthetic data, no downloads).
+name: smoke_integral
+role: student
+seed: 0
+device: cpu
+
+dataset:
+  name: synthetic
+  image_size: 8
+  channels: 3
+  num_classes: 4
+  num_samples: 64
+  batch_size: 4
+  num_workers: 0
+
+model:
+  patch_size: 2
+  dim: 16
+  depth: 1
+  num_heads: 2
+  num_register_tokens: 0
+  class_dropout_prob: 0.1
+  learn_sigma: false
+  use_cfg_embedding: true
+
+method:
+  name: split_integral
+  loss_weights:
+    global: 1.0
+    first: 1.0
+    second: 1.0
+  min_time_gap: 1.0e-4
+
+train:
+  n_steps: 4
+  lr: 1.0e-3
+  weight_decay: 0.0
+  grad_clip: 1.0
+  amp_dtype: none
+  ema_decay: 0.9
+  log_every: 1
+  sample_every: 2
+  ckpt_every: 2
+  keep_last_ckpts: 2
+  n_sample_images: 4
+  sample_steps: [1, 2]
+  sample_cfg_scale: 1.0
+  save_final: true
+
+paths:
+  output_dir: runs/smoke_integral

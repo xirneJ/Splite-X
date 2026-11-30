@@ -174,9 +174,7 @@ class RectifiedFlow(nn.Module):
             c = None
         else:
             raise ValueError("Either batch_size or class_labels must be provided")
-        
-        print('class labels: ', c)
-        
+
         z = torch.randn((batch_size, self.channels, self.image_size, self.image_size), device=self.device)
         
         images = []
@@ -190,7 +188,6 @@ class RectifiedFlow(nn.Module):
 
         for step in range(1, len(t_span)):
             if self.use_cond and c is not None:
-                print(f"sample using cfg_scale: {cfg_scale}")
                 v_t = self.net.forward_with_cfg(z, t, c, cfg_scale)
             else:
                 v_t = self.net(z, t)
@@ -223,7 +220,6 @@ class RectifiedFlow(nn.Module):
             raise ValueError("Cannot sample each class when num_classes is None")
         
         c = torch.arange(self.num_classes, device=self.device).repeat(n_per_class)
-        print('class: ', c)
         z = torch.randn(self.num_classes * n_per_class, self.channels, self.image_size, self.image_size, device=self.device)
         
         # FIXED: Consistent trajectory tracking
@@ -235,7 +231,6 @@ class RectifiedFlow(nn.Module):
 
         for step in range(1, len(t_span)):
             if self.use_cond:
-                print(f"Using cfg_scale: {cfg_scale}")
                 v_t = self.net.forward_with_cfg(z, t, c, cfg_scale)
             else:
                 v_t = self.net(z, t)

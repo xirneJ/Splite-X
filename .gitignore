@@ -4,3 +4,18 @@
 __pycache__/
 *.pyc
 .ruff_cache/
+
+# Datasets and run outputs.
+data/
+runs/
+outputs/
+fid_stats/
+*.pth
+*.log
+
+# Local scratch directories (see EXPERIMENT.md).
+.pylibs/
+.torch-cache/
+.uv-tmp-cache/
+.test-scratch/
+.scratch/

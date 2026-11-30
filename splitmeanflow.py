@@ -279,7 +279,12 @@ def _teacher_parameter_is_semantically_compatible(name):
     )
 
 
-def create_student_from_teacher(teacher_dit, return_report=False):
+def create_student_from_teacher(
+    teacher_dit,
+    return_report=False,
+    class_dropout_prob=0.1,
+    output_mode="integral",
+):
     """Create an interval-aware SMDiT and copy only safe teacher tensors.
 
     A matching shape is necessary but not sufficient. Time-conditioned blocks,
@@ -287,6 +292,9 @@ def create_student_from_teacher(teacher_dit, return_report=False):
     because the student's interval-conditioning and output semantics differ.
     """
     from dit import SMDiT
+
+    if output_mode not in ("integral", "velocity"):
+        raise ValueError(f"unsupported output_mode {output_mode!r}")
 
     num_register_tokens = 0
     if hasattr(teacher_dit, "register_tokens") and teacher_dit.register_tokens is not None:
@@ -300,9 +308,10 @@ def create_student_from_teacher(teacher_dit, return_report=False):
         depth=len(teacher_dit.blocks),
         num_heads=teacher_dit.num_heads,
         num_register_tokens=num_register_tokens,
-        class_dropout_prob=0.1,
+        class_dropout_prob=class_dropout_prob,
         num_classes=teacher_dit.num_classes,
         learn_sigma=teacher_dit.learn_sigma,
+        output_mode=output_mode,
     )
 
     teacher_state = teacher_dit.state_dict()

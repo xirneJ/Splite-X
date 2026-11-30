@@ -1,0 +1,50 @@
+# Velocity teacher for MNIST (28x28). Cheap sanity check of the full pipeline.
+name: mnist_teacher
+role: teacher
+seed: 0
+device: cuda
+
+dataset:
+  name: mnist
+  root: ./data
+  image_size: 28
+  batch_size: 256
+  num_workers: 8
+
+model:
+  patch_size: 4
+  dim: 256
+  depth: 8
+  num_heads: 4
+  num_register_tokens: 0
+  class_dropout_prob: 0.1
+  learn_sigma: false
+
+teacher:
+  sigma_min: 1.0e-6
+  lambda_weight: 0.001
+  cfg_rate: 0.2
+  use_immiscible: true
+  immiscible_candidates: 4
+  sampling_schedule: cosine
+
+train:
+  n_steps: 50000
+  lr: 1.0e-4
+  weight_decay: 1.0e-4
+  grad_clip: 1.0
+  amp_dtype: bf16
+  ema_decay: 0.9999
+  log_every: 50
+  sample_every: 2500
+  ckpt_every: 2500
+  keep_last_ckpts: 3
+  n_sample_images: 50
+  sample_steps: [4, 8]
+  sample_cfg_scale: 2.0
+  save_final: true
+  tensorboard: false
+  comet_project: null
+
+paths:
+  output_dir: runs/mnist_teacher

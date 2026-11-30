@@ -278,21 +278,29 @@ class DiT(nn.Module):
         x = self.unpatchify(x)                   # (N, out_channels, H, W)
         return x
 
-    def forward_with_cfg(self, x, t, y, cfg_scale, is_train_student=False):
+    def forward_with_cfg(self, x, t, y, cfg_scale):
+        """Apply classifier-free guidance to the velocity prediction.
+
+        ``t`` may be a scalar or a ``[batch]`` tensor; both are broadcast so the
+        teacher sampler and the student baseline can share this path.
+        """
+        if self.y_embedder is None:
+            raise ValueError("CFG requires a conditional DiT with a label embedder")
+        batch = x.shape[0]
+        t = t.reshape(-1)
+        if t.numel() == 1:
+            t = t.expand(batch)
+        if t.shape[0] != batch:
+            raise ValueError(f"t has {t.shape[0]} entries for batch {batch}")
+        if y is None:
+            raise ValueError("CFG requires class labels")
         x = x.repeat(2, 1, 1, 1)
-        if is_train_student:
-            t = t.repeat(2)
-        else:
-            t = t.repeat(x.shape[0])
+        t = t.repeat(2)
         y = y.repeat(2)
-        y[len(x) // 2:] = self.y_embedder.num_classes
-        print('x.shape', x.shape)
-        print('t.shape', t.shape)
-        print('y.shape', y.shape)
+        y[batch:] = self.y_embedder.num_classes
         model_out = self.forward(x, t, y)
-        cond_eps, uncond_eps = model_out.split(len(x) // 2)
-        out = uncond_eps + (cond_eps - uncond_eps) * cfg_scale
-        return out
+        cond_eps, uncond_eps = model_out.split(batch)
+        return uncond_eps + (cond_eps - uncond_eps) * cfg_scale
 
 
 
@@ -312,8 +320,13 @@ class SMDiT(nn.Module):
         learn_sigma=True,
         interval_mode=True,  # New parameter to enable interval mode
         use_cfg_embedding=True,
+        output_mode="integral",
     ):
         super().__init__()
+        if output_mode not in ("integral", "velocity"):
+            raise ValueError(
+                f"output_mode must be 'integral' or 'velocity', got {output_mode!r}"
+            )
         self.learn_sigma = learn_sigma
         self.in_channels = in_channels
         self.out_channels = in_channels * 2 if learn_sigma else in_channels
@@ -321,6 +334,9 @@ class SMDiT(nn.Module):
         self.num_heads = num_heads
         self.num_classes = num_classes
         self.interval_mode = interval_mode
+        # "integral" multiplies the internal mean velocity by (t - r); "velocity"
+        # returns the internal mean velocity unchanged (SplitMeanFlow baseline).
+        self.output_mode = output_mode
         
         self.x_embedder = PatchEmbed(input_size, patch_size, in_channels, dim)
         
@@ -443,7 +459,11 @@ class SMDiT(nn.Module):
         return x
 
     def forward(self, x, r_or_t, t=None, y=None, force_drop_ids=None):
-        """Return the external interval integral I_theta = (t-r) g_theta."""
+        """Return the external output for the interval [r, t].
+
+        ``output_mode="integral"`` returns I_theta = (t-r) g_theta;
+        ``output_mode="velocity"`` returns g_theta itself (mean velocity).
+        """
         if t is None:
             raise ValueError("SMDiT interval mode requires both r and t")
         mean_velocity = self._forward_mean_velocity(
@@ -453,6 +473,8 @@ class SMDiT(nn.Module):
             y,
             force_drop_ids=force_drop_ids,
         )
+        if self.output_mode == "velocity":
+            return mean_velocity
         return mean_velocity_to_integral(mean_velocity, r_or_t, t)
 
     def forward_with_cfg(self, x, r_or_t, t=None, y=None, cfg_scale=1.0):

@@ -1,18 +1,43 @@
+import json
 import os
-import sys
-import tempfile
-import types
+import shutil
 import unittest
+import uuid
 from copy import deepcopy
 
 import torch
 from torch import nn
+from torch.utils.data import DataLoader
 
-from config_utils import load_split_integral_config
+from baseline_splitmeanflow import (
+    SplitMeanFlowBaseline,
+    create_baseline_student_from_teacher,
+    sample_velocity_times,
+)
+from checkpoint_utils import BASELINE_MODEL_TYPE, INTEGRAL_MODEL_TYPE, TEACHER_MODEL_TYPE
+from config_utils import load_experiment_config, load_split_integral_config
+from data_utils import build_dataloader
 from dit import DiT, SMDiT
 from inference import DiTInference
 from integral_utils import mean_velocity_to_integral, sample_ordered_times
 from splitmeanflow import SplitIntegralFlow, create_student_from_teacher
+from teacher import TeacherVelocityObjective, teacher_model_config_from_dit
+from train import build_checkpoint_meta
+from trainer import Trainer, requires_grad, update_ema
+
+
+def make_scratch_dir() -> str:
+    """Create a writable scratch directory inside the workspace.
+
+    ``tempfile.TemporaryDirectory`` is not used because some restricted
+    environments deny writes to the system temp directory.
+    """
+    root = os.path.join(os.getcwd(), ".test-scratch")
+    os.makedirs(root, exist_ok=True)
+    path = os.path.join(root, f"{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    os.makedirs(path, exist_ok=True)
+    return path
+
 
 
 class FakeIntegralModel(nn.Module):
@@ -301,12 +326,6 @@ class TeacherInitializationTests(unittest.TestCase):
 
 class EmaTests(unittest.TestCase):
     def test_student_ema_updates_every_smdit_parameter(self):
-        if "comet_ml" not in sys.modules:
-            stub = types.ModuleType("comet_ml")
-            stub.Experiment = object
-            sys.modules["comet_ml"] = stub
-        from train_student import update_ema
-
         torch.manual_seed(26)
         net = SMDiT(
             input_size=4,
@@ -540,7 +559,8 @@ class InferenceCheckpointTests(unittest.TestCase):
                 "min_time_gap": 1e-4,
             },
         }
-        with tempfile.TemporaryDirectory() as temp_dir:
+        temp_dir = make_scratch_dir()
+        try:
             path = os.path.join(temp_dir, "tiny.pth")
             torch.save(checkpoint, path)
 
@@ -564,6 +584,8 @@ class InferenceCheckpointTests(unittest.TestCase):
                 num_steps=2,
                 seed=41,
             )
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
         self.assertEqual(one_step.shape, (2, 1, 4, 4))
         self.assertEqual(final.shape, (2, 1, 4, 4))
@@ -597,11 +619,509 @@ class InferenceCheckpointTests(unittest.TestCase):
                 "num_register_tokens": 0,
             },
         }
-        with tempfile.TemporaryDirectory() as temp_dir:
+        temp_dir = make_scratch_dir()
+        try:
             path = os.path.join(temp_dir, "old_checkpoint.pth")
             torch.save(checkpoint, path)
             with self.assertRaises(ValueError):
                 DiTInference(path, device="cpu")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+class FakeVelocityTeacher(nn.Module):
+    """Velocity teacher returning a constant tensor."""
+
+    def __init__(self, value=0.5):
+        super().__init__()
+        self.bias = nn.Parameter(torch.tensor(float(value)))
+        self.calls = []
+
+    def forward(self, x, t, y=None):
+        self.calls.append({"x": x.detach().clone(), "t": t.detach().clone()})
+        return self.bias * torch.ones_like(x)
+
+
+class FakeVelocityStudent(nn.Module):
+    """Velocity student returning a trainable constant tensor."""
+
+    def __init__(self, value=1.0):
+        super().__init__()
+        self.scale = nn.Parameter(torch.tensor(float(value)))
+        self.calls = []
+
+    def forward(self, x, r, t=None, y=None, force_drop_ids=None):
+        self.calls.append(
+            {
+                "x": x.detach().clone(),
+                "r": r.detach().clone(),
+                "t": t.detach().clone(),
+            }
+        )
+        return self.scale * torch.ones_like(x)
+
+
+class VelocityOutputModeTests(unittest.TestCase):
+    def make_net(self, output_mode="velocity"):
+        torch.manual_seed(101)
+        return SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.0,
+            num_classes=None,
+            learn_sigma=False,
+            output_mode=output_mode,
+        )
+
+    def test_velocity_mode_returns_the_internal_mean_velocity(self):
+        net = self.make_net("velocity")
+        x = torch.randn(2, 1, 4, 4)
+        r = torch.tensor([0.1, 0.4])
+        t = torch.tensor([0.9, 0.8])
+
+        raw = net._forward_mean_velocity(x, r, t)
+
+        self.assertEqual(net.output_mode, "velocity")
+        self.assertTrue(torch.allclose(net(x, r, t), raw))
+
+    def test_integral_mode_is_the_velocity_scaled_by_the_interval(self):
+        net = self.make_net("integral")
+        x = torch.randn(2, 1, 4, 4)
+        r = torch.tensor([0.1, 0.4])
+        t = torch.tensor([0.9, 0.8])
+
+        raw = net._forward_mean_velocity(x, r, t)
+        expected = mean_velocity_to_integral(raw, r, t)
+
+        self.assertTrue(torch.allclose(net(x, r, t), expected))
+        self.assertTrue(torch.allclose(net(x, r, r), torch.zeros_like(x)))
+
+    def test_invalid_output_mode_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.make_net("bogus")
+
+
+class BaselineObjectiveTests(unittest.TestCase):
+    def test_boundary_branch_distills_teacher_velocity(self):
+        student = FakeVelocityStudent(value=1.0)
+        teacher = FakeVelocityTeacher(value=0.5)
+        baseline = SplitMeanFlowBaseline(
+            student_net=student,
+            teacher_net=teacher,
+            device="cpu",
+            channels=1,
+            image_size=2,
+            num_classes=None,
+            flow_ratio=1.0,
+            teacher_cfg_scale=1.0,
+        )
+        x0 = torch.rand(2, 1, 2, 2) * 2.0 - 1.0
+
+        result = baseline.compute_losses(x0, return_parts=True)
+        loss = result["loss"]
+        loss.backward()
+
+        self.assertAlmostEqual(float(result["batch_uses_boundary"]), 1.0)
+        self.assertAlmostEqual(float(loss.detach()), 0.25, places=6)
+        self.assertIsNotNone(student.scale.grad)
+        self.assertIsNone(teacher.bias.grad)
+        self.assertTrue(torch.allclose(student.calls[0]["r"], student.calls[0]["t"]))
+        self.assertEqual(len(teacher.calls), 1)
+        self.assertEqual(teacher.calls[0]["t"].shape, (2,))
+
+    def test_consistency_branch_uses_composed_stop_gradient_target(self):
+        student = FakeVelocityStudent(value=1.0)
+        baseline = SplitMeanFlowBaseline(
+            student_net=student,
+            teacher_net=None,
+            device="cpu",
+            channels=1,
+            image_size=2,
+            num_classes=None,
+            flow_ratio=0.0,
+        )
+        x0 = torch.rand(2, 1, 2, 2) * 2.0 - 1.0
+        torch.manual_seed(202)
+
+        result = baseline.compute_losses(x0, return_parts=True)
+        parts = result["parts"]
+
+        r, s, t = parts["r"], parts["s"], parts["t"]
+        self.assertTrue(torch.all(r < s))
+        self.assertTrue(torch.all(s < t))
+        self.assertEqual(len(student.calls), 3)
+
+        expected_z_s = parts["z_t"] - (t - s).reshape(-1, 1, 1, 1) * parts["u_zts"]
+        self.assertTrue(torch.allclose(parts["z_s"], expected_z_s))
+        expected_target = (
+            (1.0 - parts["lam"]).reshape(-1, 1, 1, 1) * parts["u_zsr"]
+            + parts["lam"].reshape(-1, 1, 1, 1) * parts["u_zts"]
+        )
+        self.assertTrue(torch.allclose(parts["target"], expected_target))
+        self.assertFalse(parts["target"].requires_grad)
+
+    def test_teacher_is_required_for_the_boundary_loss(self):
+        with self.assertRaises(ValueError):
+            SplitMeanFlowBaseline(
+                student_net=FakeVelocityStudent(),
+                teacher_net=None,
+                device="cpu",
+                channels=1,
+                image_size=2,
+                num_classes=None,
+                flow_ratio=0.5,
+            )
+
+    def test_velocity_times_are_strictly_ordered(self):
+        torch.manual_seed(203)
+        r, t = sample_velocity_times(2048, device="cpu", dtype=torch.float64)
+        self.assertTrue(torch.all(r < t))
+        self.assertTrue(torch.all(r >= 0))
+        self.assertTrue(torch.all(t <= 1))
+
+
+class BaselineSamplerTests(unittest.TestCase):
+    def make_sampler(self, value=1.0):
+        student = FakeVelocityStudent(value=value)
+        sampler = SplitMeanFlowBaseline(
+            student_net=student,
+            teacher_net=None,
+            device="cpu",
+            channels=1,
+            image_size=2,
+            num_classes=None,
+            flow_ratio=0.0,
+        )
+        return sampler, student
+
+    def test_one_step_integrates_velocity_from_zero_to_one(self):
+        torch.manual_seed(204)
+        sampler, student = self.make_sampler(value=1.0)
+
+        output = sampler.sample(batch_size=2, num_steps=1)
+
+        self.assertEqual(len(student.calls), 1)
+        call = student.calls[0]
+        self.assertTrue(torch.allclose(call["r"], torch.zeros(2)))
+        self.assertTrue(torch.allclose(call["t"], torch.ones(2)))
+        expected = (call["x"] + 1.0).clamp(-1.0, 1.0)
+        self.assertTrue(torch.allclose(output, expected))
+
+    def test_multistep_sampling_ascends_to_one_and_scales_by_dt(self):
+        torch.manual_seed(205)
+        sampler, student = self.make_sampler(value=0.5)
+
+        final, trajectory = sampler.sample(
+            batch_size=2, num_steps=4, return_all_steps=True
+        )
+
+        self.assertEqual(len(student.calls), 4)
+        self.assertEqual(trajectory.shape[0], 5)
+        times = torch.linspace(0.0, 1.0, 5)
+        for index, call in enumerate(student.calls):
+            self.assertTrue(torch.allclose(call["r"], times[index].expand(2)))
+            self.assertTrue(torch.allclose(call["t"], times[index + 1].expand(2)))
+        expected = trajectory[0].clone()
+        for call in student.calls:
+            expected = expected + (call["t"] - call["r"]).reshape(-1, 1, 1, 1) * 0.5
+        self.assertTrue(torch.allclose(final, expected.clamp(-1.0, 1.0)))
+
+
+class BaselineTeacherInitTests(unittest.TestCase):
+    def test_baseline_student_copies_all_matching_teacher_tensors(self):
+        torch.manual_seed(206)
+        teacher = DiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            num_classes=2,
+            learn_sigma=False,
+            class_dropout_prob=0.1,
+        )
+        with torch.no_grad():
+            for value in teacher.state_dict().values():
+                value.fill_(3.0)
+
+        student, report = create_baseline_student_from_teacher(
+            teacher, class_dropout_prob=0.1, return_report=True
+        )
+
+        self.assertEqual(student.output_mode, "velocity")
+        self.assertIn("x_embedder.proj.weight", report["loaded"])
+        self.assertIn("blocks.0.attn.qkv.weight", report["loaded"])
+        self.assertIn("final_layer.linear.weight", report["loaded"])
+        self.assertTrue(
+            torch.allclose(
+                student.blocks[0].attn.qkv.weight,
+                torch.full_like(student.blocks[0].attn.qkv.weight, 3.0),
+            )
+        )
+
+
+class TeacherObjectiveTests(unittest.TestCase):
+    def make_objective(self):
+        torch.manual_seed(207)
+        net = DiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            num_classes=2,
+            learn_sigma=False,
+            class_dropout_prob=0.1,
+        )
+        objective = TeacherVelocityObjective(
+            net=net,
+            device="cpu",
+            cfg_rate=0.0,
+            use_immiscible=False,
+            num_classes=2,
+        )
+        return net, objective
+
+    def test_loss_backpropagates_through_the_velocity_net(self):
+        net, objective = self.make_objective()
+        x0 = torch.rand(2, 1, 4, 4) * 2.0 - 1.0
+        labels = torch.tensor([0, 1])
+
+        result = objective.compute_losses(x0, labels)
+        self.assertIn("loss", result)
+        self.assertIn("loss_positive", result)
+        result["loss"].backward()
+
+        grads = [p.grad for p in net.parameters() if p.grad is not None]
+        self.assertTrue(any(float(grad.abs().sum()) > 0 for grad in grads))
+
+    def test_teacher_model_config_round_trips_architecture(self):
+        net, _ = self.make_objective()
+        model_config = teacher_model_config_from_dit(net)
+        self.assertEqual(model_config["image_size"], 4)
+        self.assertEqual(model_config["patch_size"], 2)
+        self.assertEqual(model_config["dim"], 16)
+        self.assertEqual(model_config["depth"], 1)
+        self.assertFalse(model_config["learn_sigma"])
+
+
+class ExperimentConfigTests(unittest.TestCase):
+    def test_smoke_config_defaults_and_overrides(self):
+        config = load_experiment_config("configs/smoke/integral_cpu.yaml")
+        self.assertEqual(config["role"], "student")
+        self.assertEqual(config["dataset"]["name"], "synthetic")
+        self.assertEqual(config["dataset"]["image_size"], 8)
+        self.assertEqual(config["train"]["sample_steps"], [1, 2])
+        self.assertEqual(config["method"]["name"], "split_integral")
+        self.assertEqual(config["paths"]["checkpoint_dir"], "runs/smoke_integral/checkpoints")
+
+        overridden = load_experiment_config(
+            "configs/smoke/integral_cpu.yaml",
+            {"train.n_steps": 2, "dataset.batch_size": 8},
+        )
+        self.assertEqual(overridden["train"]["n_steps"], 2)
+        self.assertEqual(overridden["dataset"]["batch_size"], 8)
+
+    def test_invalid_architecture_is_rejected(self):
+        with self.assertRaises(ValueError):
+            load_experiment_config(
+                "configs/smoke/integral_cpu.yaml", {"dataset.image_size": 7}
+            )
+        with self.assertRaises(ValueError):
+            load_experiment_config(
+                "configs/smoke/integral_cpu.yaml", {"method.name": "meanflow"}
+            )
+
+    def test_all_experiment_configs_load(self):
+        for path in (
+            "configs/experiments/cifar_teacher.yaml",
+            "configs/experiments/cifar_meanflow.yaml",
+            "configs/experiments/cifar_integral.yaml",
+            "configs/experiments/mnist_teacher.yaml",
+            "configs/experiments/mnist_meanflow.yaml",
+            "configs/experiments/mnist_integral.yaml",
+            "configs/smoke/teacher_cpu.yaml",
+            "configs/smoke/baseline_cpu.yaml",
+        ):
+            config = load_experiment_config(path)
+            self.assertIn(config["role"], ("student", "teacher"))
+            self.assertGreater(config["train"]["n_steps"], 0)
+
+
+class TrainerSmokeTests(unittest.TestCase):
+    def test_two_step_training_writes_metrics_samples_and_checkpoint(self):
+        torch.manual_seed(208)
+        scratch = make_scratch_dir()
+        try:
+            config = load_experiment_config(
+                "configs/smoke/integral_cpu.yaml",
+                {
+                    "paths.output_dir": scratch,
+                    "paths.checkpoint_dir": os.path.join(scratch, "checkpoints"),
+                    "train.n_steps": 2,
+                    "train.log_every": 1,
+                    "train.sample_every": 1,
+                    "train.ckpt_every": 1,
+                    "train.n_sample_images": 4,
+                },
+            )
+            net = SMDiT(
+                input_size=8,
+                patch_size=2,
+                in_channels=3,
+                dim=16,
+                depth=1,
+                num_heads=2,
+                num_register_tokens=0,
+                class_dropout_prob=0.1,
+                num_classes=4,
+                learn_sigma=False,
+                output_mode="integral",
+            )
+            objective = SplitIntegralFlow(
+                student_net=net,
+                device="cpu",
+                channels=3,
+                image_size=8,
+                num_classes=4,
+            )
+            ema_model = deepcopy(net)
+            requires_grad(ema_model, False)
+            ema_model.eval()
+            ema_objective = SplitIntegralFlow(
+                student_net=ema_model,
+                device="cpu",
+                channels=3,
+                image_size=8,
+                num_classes=4,
+            )
+            dataloader, _ = build_dataloader(config["dataset"], train=True)
+            sample_fns = {
+                "model": lambda num_steps, cfg_scale, num_samples: objective.sample(
+                    batch_size=num_samples,
+                    num_steps=num_steps,
+                    cfg_scale=cfg_scale,
+                ),
+                "ema": lambda num_steps, cfg_scale, num_samples: ema_objective.sample(
+                    batch_size=num_samples,
+                    num_steps=num_steps,
+                    cfg_scale=cfg_scale,
+                ),
+            }
+            trainer = Trainer(
+                config=config,
+                model=net,
+                ema_model=ema_model,
+                objective=objective,
+                dataloader=dataloader,
+                device="cpu",
+                sample_fns=sample_fns,
+                checkpoint_meta=build_checkpoint_meta(
+                    config,
+                    INTEGRAL_MODEL_TYPE,
+                    {
+                        "image_size": 8,
+                        "in_channels": 3,
+                        "patch_size": 2,
+                        "dim": 16,
+                        "depth": 1,
+                        "num_heads": 2,
+                        "num_register_tokens": 0,
+                        "num_classes": 4,
+                        "learn_sigma": False,
+                        "class_dropout_prob": 0.1,
+                        "use_cfg_embedding": True,
+                    },
+                ),
+            )
+            final_step = trainer.run()
+            self.assertEqual(final_step, 2)
+            self.assertTrue(os.path.isfile(os.path.join(scratch, "metrics.jsonl")))
+            self.assertTrue(os.path.isfile(os.path.join(scratch, "checkpoints", "final.pth")))
+            self.assertTrue(os.path.isfile(os.path.join(scratch, "resolved_config.yaml")))
+            sample_files = os.listdir(os.path.join(scratch, "samples"))
+            self.assertTrue(sample_files)
+            with open(os.path.join(scratch, "metrics.jsonl"), encoding="utf-8") as handle:
+                first_record = json.loads(handle.readline())
+            self.assertEqual(first_record["step"], 0)
+            self.assertIn("loss", first_record)
+
+            # The saved checkpoint must be loadable by the inference path.
+            inference = DiTInference(
+                os.path.join(scratch, "checkpoints", "final.pth"), device="cpu"
+            )
+            images = inference.sample(num_samples=2, class_labels=0, cfg_scale=1.0, num_steps=1, seed=7)
+            self.assertEqual(images.shape, (2, 3, 8, 8))
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+class BaselineInferenceTests(unittest.TestCase):
+    def test_baseline_checkpoint_uses_velocity_sampler(self):
+        torch.manual_seed(209)
+        net = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.0,
+            num_classes=2,
+            learn_sigma=False,
+            output_mode="velocity",
+        )
+        state = {name: value.clone() for name, value in net.state_dict().items()}
+        checkpoint = {
+            "model": state,
+            "ema": state,
+            "config": {
+                "model_type": BASELINE_MODEL_TYPE,
+                "image_size": 4,
+                "image_channels": 1,
+                "num_classes": 2,
+                "patch_size": 2,
+                "model_dim": 16,
+                "model_depth": 1,
+                "model_num_heads": 2,
+                "num_register_tokens": 0,
+                "class_dropout_prob": 0.0,
+                "use_cfg_embedding": True,
+            },
+        }
+        scratch = make_scratch_dir()
+        try:
+            path = os.path.join(scratch, "baseline.pth")
+            torch.save(checkpoint, path)
+            inference = DiTInference(path, device="cpu")
+            self.assertEqual(inference.model.output_mode, "velocity")
+            self.assertEqual(inference.model_type, BASELINE_MODEL_TYPE)
+            images = inference.sample(
+                num_samples=2, class_labels=0, cfg_scale=1.0, num_steps=2, seed=5
+            )
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+        self.assertEqual(images.shape, (2, 1, 4, 4))
+        self.assertGreaterEqual(float(images.min()), 0.0)
+        self.assertLessEqual(float(images.max()), 1.0)
+
+
+class CheckpointMetadataTests(unittest.TestCase):
+    def test_model_type_constants_are_distinct(self):
+        self.assertEqual(INTEGRAL_MODEL_TYPE, "split_integral_flow")
+        self.assertEqual(BASELINE_MODEL_TYPE, "split_meanflow")
+        self.assertEqual(TEACHER_MODEL_TYPE, "teacher_flow")
 
 
 if __name__ == "__main__":
