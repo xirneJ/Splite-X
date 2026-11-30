@@ -18,11 +18,12 @@ class DiTInference:
         checkpoint = torch.load(checkpoint_path, map_location=device)
 
         config = checkpoint.get('config', {})
-        model_type = config.get('model_type', 'split_integral_flow')
+        model_type = config.get('model_type')
         if model_type != 'split_integral_flow':
             raise ValueError(
                 f"Unsupported checkpoint model_type={model_type!r}; "
-                "expected 'split_integral_flow'"
+                "expected an explicit 'split_integral_flow' marker. "
+                "Old mean-velocity checkpoints cannot be used by this sampler."
             )
 
         self.image_size = config.get('image_size', 64)
@@ -34,6 +35,7 @@ class DiTInference:
         self.model_num_heads = config.get('model_num_heads', 6)
         self.num_register_tokens = config.get('num_register_tokens', 0)
         self.class_dropout_prob = config.get('class_dropout_prob', 0.1)
+        self.use_cfg_embedding = config.get('use_cfg_embedding', True)
 
         print("Initializing Split-Integral Flow SMDiT...")
         self.model = SMDiT(
@@ -47,6 +49,7 @@ class DiTInference:
             num_classes=self.num_classes,
             learn_sigma=False,
             class_dropout_prob=self.class_dropout_prob,
+            use_cfg_embedding=self.use_cfg_embedding,
         ).to(device)
 
         if 'ema' in checkpoint:

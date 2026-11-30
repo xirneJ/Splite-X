@@ -121,7 +121,8 @@ grad_norm
 ```
 
 Checkpoints include `model_type: split_integral_flow` and the SMDiT architecture
-needed by inference.
+needed by inference. The inference loader requires this explicit marker and
+rejects old mean-velocity checkpoints instead of silently mixing interfaces.
 
 ## Generation
 

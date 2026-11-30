@@ -128,6 +128,12 @@ class SplitIntegralFlowLossTests(unittest.TestCase):
         self.assertIn("loss_first", result)
         self.assertIn("loss_second", result)
 
+    def test_trainer_has_no_teacher_or_legacy_training_interface(self):
+        trainer, _ = self.make_trainer()
+
+        self.assertFalse(hasattr(trainer, "teacher"))
+        self.assertFalse(hasattr(trainer, "legacy_options"))
+
 
 class SMDiTIntegralOutputTests(unittest.TestCase):
     def test_external_sm_dit_output_is_the_interval_integral(self):
@@ -151,13 +157,42 @@ class SMDiTIntegralOutputTests(unittest.TestCase):
         r = torch.tensor([0.1, 0.3])
         t = torch.tensor([0.9, 0.8])
 
-        raw = net.forward_raw(x, r, t)
+        raw = net._forward_mean_velocity(x, r, t)
         integral = net(x, r, t)
         expected = mean_velocity_to_integral(raw, r, t)
 
+        self.assertFalse(hasattr(net, "forward_raw"))
         self.assertTrue(torch.allclose(integral, expected))
         zero = net(x, r, r)
         self.assertTrue(torch.equal(zero, torch.zeros_like(zero)))
+
+    def test_cfg_is_applied_directly_to_the_interval_integral(self):
+        torch.manual_seed(18)
+        net = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.1,
+            num_classes=2,
+            learn_sigma=False,
+        )
+        net.eval()
+        x = torch.randn(2, 1, 4, 4)
+        r = torch.tensor([0.1, 0.2])
+        t = torch.tensor([0.9, 0.8])
+        labels = torch.tensor([0, 1])
+        null_labels = torch.full_like(labels, net.y_embedder.num_classes)
+
+        cond = net(x, r, t, labels)
+        uncond = net(x, r, t, null_labels)
+        expected = uncond + 2.5 * (cond - uncond)
+        actual = net.forward_with_cfg(x, r, t, labels, cfg_scale=2.5)
+
+        self.assertTrue(torch.allclose(actual, expected))
 
 
 class SplitIntegralSamplerTests(unittest.TestCase):
@@ -321,5 +356,39 @@ class InferenceCheckpointTests(unittest.TestCase):
         self.assertEqual(trajectory.shape, (3, 2, 1, 4, 4))
         self.assertGreaterEqual(float(one_step.min()), 0.0)
         self.assertLessEqual(float(one_step.max()), 1.0)
+
+    def test_inference_rejects_checkpoint_without_integral_model_marker(self):
+        net = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.0,
+            num_classes=2,
+            learn_sigma=False,
+        )
+        checkpoint = {
+            "ema": net.state_dict(),
+            "config": {
+                "image_size": 4,
+                "image_channels": 1,
+                "num_classes": 2,
+                "patch_size": 2,
+                "model_dim": 16,
+                "model_depth": 1,
+                "model_num_heads": 2,
+                "num_register_tokens": 0,
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = os.path.join(temp_dir, "old_checkpoint.pth")
+            torch.save(checkpoint, path)
+            with self.assertRaises(ValueError):
+                DiTInference(path, device="cpu")
+
+
 if __name__ == "__main__":
     unittest.main()

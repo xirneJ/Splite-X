@@ -38,7 +38,6 @@ class SplitIntegralFlow(nn.Module):
     def __init__(
         self,
         student_net: nn.Module,
-        teacher_model: nn.Module | None = None,
         device: str | torch.device = "cuda",
         channels: int = 3,
         image_size: int = 16,
@@ -46,11 +45,9 @@ class SplitIntegralFlow(nn.Module):
         loss_weights: dict | None = None,
         min_time_gap: float = 1e-4,
         cfg_scale: float = 1.0,
-        **legacy_options,
     ):
         super().__init__()
         self.student = student_net
-        self.teacher = teacher_model
         self.device = device
         self.channels = channels
         self.image_size = image_size
@@ -65,10 +62,6 @@ class SplitIntegralFlow(nn.Module):
         self.lambda_second = float(weights.get("second", weights.get("lambda_second", 1.0)))
         if min(self.lambda_global, self.lambda_first, self.lambda_second) < 0:
             raise ValueError("loss weights must be non-negative")
-
-        # Accepted for old call sites; these options no longer participate in
-        # the Split-Integral Flow objective.
-        self.legacy_options = dict(legacy_options)
 
     def sample_ordered_times(self, batch_size: int):
         """Sample r < s < t in [0, 1] for the current training device."""
@@ -159,7 +152,7 @@ class SplitIntegralFlow(nn.Module):
 
     def _predict_integral(self, z, r, t, c, cfg_scale=None):
         scale = self.cfg_scale if cfg_scale is None else float(cfg_scale)
-        if self.use_cond and c is not None and scale > 1.0:
+        if self.use_cond and c is not None and scale != 1.0:
             return self.student.forward_with_cfg(z, r, t, c, scale)
         return self.student(z, r, t, c)
 

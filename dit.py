@@ -405,7 +405,7 @@ class SMDiT(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
-    def forward_raw(self, x, r_or_t, t=None, y=None):
+    def _forward_mean_velocity(self, x, r_or_t, t=None, y=None):
         """
         Predict the network's internal mean velocity g_theta(z_t, r, t).
 
@@ -441,14 +441,18 @@ class SMDiT(nn.Module):
         """Return the external interval integral I_theta = (t-r) g_theta."""
         if t is None:
             raise ValueError("SMDiT interval mode requires both r and t")
-        mean_velocity = self.forward_raw(x, r_or_t, t, y)
+        mean_velocity = self._forward_mean_velocity(x, r_or_t, t, y)
         return mean_velocity_to_integral(mean_velocity, r_or_t, t)
 
     def forward_with_cfg(self, x, r_or_t, t=None, y=None, cfg_scale=1.0):
-        """
-        Forward with classifier-free guidance, supporting both modes.
-        """
-    
+        """Apply classifier-free guidance directly to the interval integral."""
+        if t is None:
+            raise ValueError("SMDiT CFG interval mode requires both r and t")
+        if self.use_cond and y is None:
+            raise ValueError("Conditional SMDiT CFG requires class labels")
+        if self.y_embedder is not None and not self.y_embedder.use_cfg_embedding:
+            raise ValueError("SMDiT was created without an unconditional CFG token")
+
         x = x.repeat(2, 1, 1, 1)
         r_or_t = r_or_t.repeat(2)
         t = t.repeat(2)
