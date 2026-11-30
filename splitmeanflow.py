@@ -98,20 +98,38 @@ class SplitIntegralFlow(nn.Module):
         z_s = (1.0 - s_view) * x0 + s_view * noise
         z_r = (1.0 - r_view) * x0 + r_view * noise
 
+        # Use one class-dropout mask for all three branches of a training path.
+        force_drop_ids = None
+        y_embedder = getattr(self.student, "y_embedder", None)
+        if (
+            c is not None
+            and self.student.training
+            and y_embedder is not None
+            and y_embedder.dropout_prob > 0
+        ):
+            force_drop_ids = (
+                torch.rand(batch_size, device=x0.device) < y_embedder.dropout_prob
+            ).long()
+        student_kwargs = (
+            {"force_drop_ids": force_drop_ids}
+            if force_drop_ids is not None
+            else {}
+        )
+
         # Branch 0: whole interval [r, t].
-        I0 = self.student(z_t, r, t, c)
+        I0 = self.student(z_t, r, t, c, **student_kwargs)
         I0_target = z_t - z_r
         loss_global = _mse(I0, I0_target)
 
         # Branch 1: first interval [s, t].
-        I1 = self.student(z_t, s, t, c)
+        I1 = self.student(z_t, s, t, c, **student_kwargs)
         I1_target = z_t - z_s
         loss_first = _mse(I1, I1_target)
 
         # Branch 2 starts from the predicted intermediate state. It must not
         # backpropagate through I1 or through the composed stop-gradient target.
         z_s_hat = (z_t - I1).detach()
-        I2 = self.student(z_s_hat, r, s, c)
+        I2 = self.student(z_s_hat, r, s, c, **student_kwargs)
         I2_target = (I0 - I1).detach()
         loss_second = _mse(I2, I2_target)
 
@@ -252,11 +270,21 @@ class SplitIntegralFlow(nn.Module):
 SplitMeanFlow = SplitIntegralFlow
 
 
-def create_student_from_teacher(teacher_dit, teacher_checkpoint_path=None):
-    """Create an interval-aware SMDiT and copy compatible teacher weights.
+def _teacher_parameter_is_semantically_compatible(name):
+    """Only initialize parameters whose semantics do not depend on time output."""
+    return (
+        name == "pos_embed"
+        or name == "y_embedder.embedding.weight"
+        or name.startswith("x_embedder.")
+    )
 
-    The teacher is only a weight initializer here. It is never used as an EMA
-    teacher or in the objective.
+
+def create_student_from_teacher(teacher_dit, return_report=False):
+    """Create an interval-aware SMDiT and copy only safe teacher tensors.
+
+    A matching shape is necessary but not sufficient. Time-conditioned blocks,
+    time embeddings, and the velocity output layer are intentionally skipped
+    because the student's interval-conditioning and output semantics differ.
     """
     from dit import SMDiT
 
@@ -279,8 +307,28 @@ def create_student_from_teacher(teacher_dit, teacher_checkpoint_path=None):
 
     teacher_state = teacher_dit.state_dict()
     student_state = student.state_dict()
+    loaded = []
+    skipped = []
     for name, value in teacher_state.items():
-        if name in student_state and value.shape == student_state[name].shape:
-            student_state[name].copy_(value)
+        if name not in student_state:
+            skipped.append(name)
+            continue
+        if value.shape != student_state[name].shape:
+            skipped.append(name)
+            continue
+        if not _teacher_parameter_is_semantically_compatible(name):
+            skipped.append(name)
+            continue
+        student_state[name].copy_(value)
+        loaded.append(name)
+
     student.load_state_dict(student_state)
+    report = {"loaded": loaded, "skipped": skipped}
+    print(f"Teacher init loaded {len(loaded)} tensors: {loaded}")
+    print(
+        f"Teacher init skipped {len(skipped)} tensors whose semantics are "
+        "time-conditioned, output-specific, incompatible, or absent in SMDiT."
+    )
+    if return_report:
+        return student, report
     return student

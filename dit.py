@@ -405,7 +405,7 @@ class SMDiT(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
-    def _forward_mean_velocity(self, x, r_or_t, t=None, y=None):
+    def _forward_mean_velocity(self, x, r_or_t, t=None, y=None, force_drop_ids=None):
         """
         Predict the network's internal mean velocity g_theta(z_t, r, t).
 
@@ -421,9 +421,14 @@ class SMDiT(nn.Module):
         # Time embedding for the interval [r, t].
         t_emb = self.t_embedder(r_or_t, t)
 
-        # Class embedding
+        # Class embedding. A shared force_drop_ids mask lets all three
+        # Split-Integral branches use the same conditional/unconditional label.
         if self.use_cond and y is not None:
-            y_emb = self.y_embedder(y, self.training)
+            y_emb = self.y_embedder(
+                y,
+                self.training,
+                force_drop_ids=force_drop_ids,
+            )
             c = t_emb + y_emb
         else:
             c = t_emb
@@ -437,11 +442,17 @@ class SMDiT(nn.Module):
         x = self.unpatchify(x)
         return x
 
-    def forward(self, x, r_or_t, t=None, y=None):
+    def forward(self, x, r_or_t, t=None, y=None, force_drop_ids=None):
         """Return the external interval integral I_theta = (t-r) g_theta."""
         if t is None:
             raise ValueError("SMDiT interval mode requires both r and t")
-        mean_velocity = self._forward_mean_velocity(x, r_or_t, t, y)
+        mean_velocity = self._forward_mean_velocity(
+            x,
+            r_or_t,
+            t,
+            y,
+            force_drop_ids=force_drop_ids,
+        )
         return mean_velocity_to_integral(mean_velocity, r_or_t, t)
 
     def forward_with_cfg(self, x, r_or_t, t=None, y=None, cfg_scale=1.0):

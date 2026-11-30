@@ -1,15 +1,18 @@
 import os
+import sys
 import tempfile
+import types
 import unittest
+from copy import deepcopy
 
 import torch
 from torch import nn
 
 from config_utils import load_split_integral_config
-from dit import SMDiT
+from dit import DiT, SMDiT
 from inference import DiTInference
 from integral_utils import mean_velocity_to_integral, sample_ordered_times
-from splitmeanflow import SplitIntegralFlow
+from splitmeanflow import SplitIntegralFlow, create_student_from_teacher
 
 
 class FakeIntegralModel(nn.Module):
@@ -57,6 +60,24 @@ class IntegralUtilsTests(unittest.TestCase):
         self.assertEqual(r.dtype, torch.float64)
         self.assertLess(float(r.min()), 0.05)
         self.assertGreater(float(t.max()), 0.95)
+
+    def test_min_time_gap_is_enforced_for_all_four_gaps(self):
+        torch.manual_seed(8)
+        min_gap = 0.01
+        for dtype in (torch.float32, torch.float64):
+            r, s, t = sample_ordered_times(
+                4096,
+                device="cpu",
+                dtype=dtype,
+                min_gap=min_gap,
+            )
+            gaps = torch.stack((r, s - r, t - s, 1.0 - t), dim=1)
+            tolerance = 1e-8 if dtype == torch.float32 else 1e-12
+
+            self.assertTrue(torch.all(gaps >= min_gap - tolerance))
+            self.assertTrue(torch.all(gaps.sum(dim=1) <= 1.0 + tolerance))
+            self.assertTrue(torch.all(r > 0))
+            self.assertTrue(torch.all(t < 1))
 
 
 class SplitIntegralFlowLossTests(unittest.TestCase):
@@ -133,6 +154,189 @@ class SplitIntegralFlowLossTests(unittest.TestCase):
 
         self.assertFalse(hasattr(trainer, "teacher"))
         self.assertFalse(hasattr(trainer, "legacy_options"))
+
+
+class GradientPropagationTests(unittest.TestCase):
+    def make_net(self):
+        torch.manual_seed(24)
+        net = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.0,
+            num_classes=None,
+            learn_sigma=False,
+        )
+        with torch.no_grad():
+            net.final_layer.linear.weight.normal_(0.0, 0.1)
+            net.final_layer.linear.bias.normal_(0.0, 0.1)
+        return net
+
+    def test_l2_is_detached_locally_but_updates_shared_parameters(self):
+        net = self.make_net()
+        trainer = SplitIntegralFlow(
+            student_net=net,
+            device="cpu",
+            channels=1,
+            image_size=4,
+            num_classes=None,
+        )
+        x0 = torch.rand(2, 1, 4, 4) * 2.0 - 1.0
+        noise = torch.randn_like(x0)
+        result = trainer.compute_losses(x0, noise=noise, return_parts=True)
+        parts = result["parts"]
+
+        grad_i0, grad_i1 = torch.autograd.grad(
+            result["loss_second"],
+            (parts["I0"], parts["I1"]),
+            retain_graph=True,
+            allow_unused=True,
+        )
+        self.assertIsNone(grad_i0)
+        self.assertIsNone(grad_i1)
+        self.assertFalse(parts["z_s_hat"].requires_grad)
+        self.assertIsNone(parts["I2_target"].grad_fn)
+
+        before_i0 = parts["I0"].detach().clone()
+        before_i1 = parts["I1"].detach().clone()
+        before_i2 = parts["I2"].detach().clone()
+        optimizer = torch.optim.Adam(net.parameters(), lr=0.01)
+        optimizer.zero_grad()
+        result["loss_second"].backward()
+
+        l2_grads = [p.grad for p in net.parameters() if p.grad is not None]
+        self.assertTrue(any(grad.abs().sum().item() > 0 for grad in l2_grads))
+        optimizer.step()
+
+        after_i0 = net(parts["z_t"], parts["r"], parts["t"])
+        after_i1 = net(parts["z_t"], parts["s"], parts["t"])
+        after_i2 = net(parts["z_s_hat"], parts["r"], parts["s"])
+        self.assertGreater((after_i0 - before_i0).abs().max().item(), 0.0)
+        self.assertGreater((after_i1 - before_i1).abs().max().item(), 0.0)
+        self.assertGreater((after_i2 - before_i2).abs().max().item(), 0.0)
+
+        # L2 updates the one shared network only through I2; future calls to
+        # every branch therefore observe the same updated parameter set.
+        self.assertIs(trainer.student, net)
+
+
+class CFGTrainingConsistencyTests(unittest.TestCase):
+    def test_all_three_branches_share_the_same_class_dropout_mask(self):
+        torch.manual_seed(26)
+        net = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.5,
+            num_classes=2,
+            learn_sigma=False,
+        )
+        net.train()
+        trainer = SplitIntegralFlow(
+            student_net=net,
+            device="cpu",
+            channels=1,
+            image_size=4,
+            num_classes=2,
+        )
+        labels = torch.tensor([0, 1])
+        seen_labels = []
+        handle = net.y_embedder.embedding.register_forward_hook(
+            lambda module, args, output: seen_labels.append(args[0].detach().clone())
+        )
+        try:
+            trainer.compute_losses(
+                torch.rand(2, 1, 4, 4) * 2.0 - 1.0,
+                c=labels,
+            )
+        finally:
+            handle.remove()
+
+        self.assertEqual(len(seen_labels), 3)
+        self.assertTrue(torch.equal(seen_labels[0], seen_labels[1]))
+        self.assertTrue(torch.equal(seen_labels[0], seen_labels[2]))
+
+
+class TeacherInitializationTests(unittest.TestCase):
+    def test_teacher_initialization_uses_explicit_semantic_allowlist(self):
+        torch.manual_seed(25)
+        teacher = DiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            num_classes=2,
+            learn_sigma=False,
+            class_dropout_prob=0.1,
+        )
+        with torch.no_grad():
+            for value in teacher.state_dict().values():
+                value.fill_(3.0)
+
+        student, report = create_student_from_teacher(teacher, return_report=True)
+
+        expected_loaded = {
+            "pos_embed",
+            "x_embedder.proj.weight",
+            "x_embedder.proj.bias",
+            "y_embedder.embedding.weight",
+        }
+        self.assertEqual(set(report["loaded"]), expected_loaded)
+        self.assertIn("blocks.0.attn.qkv.weight", report["skipped"])
+        self.assertIn("final_layer.linear.weight", report["skipped"])
+        self.assertTrue(torch.allclose(student.x_embedder.proj.weight, torch.full_like(student.x_embedder.proj.weight, 3.0)))
+        self.assertFalse(torch.allclose(student.blocks[0].attn.qkv.weight, torch.full_like(student.blocks[0].attn.qkv.weight, 3.0)))
+
+
+class EmaTests(unittest.TestCase):
+    def test_student_ema_updates_every_smdit_parameter(self):
+        if "comet_ml" not in sys.modules:
+            stub = types.ModuleType("comet_ml")
+            stub.Experiment = object
+            sys.modules["comet_ml"] = stub
+        from train_student import update_ema
+
+        torch.manual_seed(26)
+        net = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.1,
+            num_classes=2,
+            learn_sigma=False,
+        )
+        ema = deepcopy(net)
+        with torch.no_grad():
+            for parameter in net.parameters():
+                parameter.fill_(2.0)
+            for parameter in ema.parameters():
+                parameter.zero_()
+
+        update_ema(ema, net, decay=0.25)
+
+        net_params = dict(net.named_parameters())
+        ema_params = dict(ema.named_parameters())
+        self.assertEqual(set(net_params), set(ema_params))
+        self.assertIn("t_embedder.interval_embedder.0.weight", ema_params)
+        self.assertIn("y_embedder.embedding.weight", ema_params)
+        self.assertIn("final_layer.linear.weight", ema_params)
+        for name in net_params:
+            self.assertTrue(torch.allclose(ema_params[name], net_params[name] * 0.75))
 
 
 class SMDiTIntegralOutputTests(unittest.TestCase):
@@ -316,8 +520,11 @@ class InferenceCheckpointTests(unittest.TestCase):
             num_classes=2,
             learn_sigma=False,
         )
+        ema_state = {name: value.clone() for name, value in net.state_dict().items()}
+        model_state = {name: torch.zeros_like(value) for name, value in ema_state.items()}
         checkpoint = {
-            "ema": net.state_dict(),
+            "model": model_state,
+            "ema": ema_state,
             "config": {
                 "model_type": "split_integral_flow",
                 "image_size": 4,
@@ -328,6 +535,8 @@ class InferenceCheckpointTests(unittest.TestCase):
                 "model_depth": 1,
                 "model_num_heads": 2,
                 "num_register_tokens": 0,
+                "class_dropout_prob": 0.1,
+                "use_cfg_embedding": True,
                 "min_time_gap": 1e-4,
             },
         }
@@ -336,6 +545,11 @@ class InferenceCheckpointTests(unittest.TestCase):
             torch.save(checkpoint, path)
 
             inference = DiTInference(path, device="cpu")
+            loaded_state = inference.model.state_dict()
+            self.assertEqual(set(loaded_state), set(ema_state))
+            for name in ema_state:
+                self.assertTrue(torch.allclose(loaded_state[name], ema_state[name]))
+            self.assertIs(inference.sampler.student, inference.model)
             one_step = inference.sample(
                 num_samples=2,
                 class_labels=0,

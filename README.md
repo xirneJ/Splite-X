@@ -12,9 +12,11 @@ large time to small time and updates states by subtraction.
 
 > Important: the imported SplitMeanFlow teacher code uses the opposite
 > convention (`alpha=t` for data, `t=0` for noise). The teacher checkpoint, when
-> available, is now used only for compatible backbone initialization. It is not
-> used in the training objective. If the path does not exist, the SMDiT student
-> is trained from scratch.
+> available, is used only for an explicit semantic allowlist: image patch
+> embedding, fixed positional embedding, and class embedding. Time-conditioned
+> blocks and the velocity output layer are skipped because their semantics differ
+> from the interval-integral student. The teacher is never used in the training
+> objective. If the path does not exist, the SMDiT student is trained from scratch.
 
 ## Objective
 
@@ -67,7 +69,9 @@ z_{t_{i+1}} = z_ti - I_i
 The sampler never multiplies the network output by `dt`, because the output is
 already the interval integral. CFG is supported through SMDiT and is applied to
 the integral prediction. SMDiT reserves an unconditional class token and uses a
-0.1 label-dropout rate during training so the CFG null branch is learned.
+0.1 label-dropout rate during training so the CFG null branch is learned. The
+three training branches share one class-dropout mask per path, so `I0`, `I1`,
+and `I2` always use the same conditional/unconditional label assignment.
 
 ## Configuration
 
