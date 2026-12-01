@@ -374,6 +374,7 @@ def create_student_from_teacher(
     return_report=False,
     class_dropout_prob=0.1,
     output_mode="integral",
+    grad_checkpoint=False,
 ):
     """Create an interval-aware SMDiT and copy only safe teacher tensors.
 
@@ -402,6 +403,7 @@ def create_student_from_teacher(
         num_classes=teacher_dit.num_classes,
         learn_sigma=teacher_dit.learn_sigma,
         output_mode=output_mode,
+        grad_checkpoint=grad_checkpoint,
     )
 
     teacher_state = teacher_dit.state_dict()

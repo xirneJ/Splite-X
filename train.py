@@ -139,6 +139,7 @@ def _student_common_kwargs(config: dict) -> dict:
         num_classes=dataset.get("num_classes"),
         learn_sigma=bool(model["learn_sigma"]),
         use_cfg_embedding=bool(model["use_cfg_embedding"]),
+        grad_checkpoint=bool(model.get("grad_checkpoint", False)),
     )
 
 
@@ -203,6 +204,7 @@ def build_student_and_objective(config: dict, device: torch.device):
                 teacher,
                 class_dropout_prob=float(model_config["class_dropout_prob"]),
                 output_mode="integral",
+                grad_checkpoint=bool(model_config.get("grad_checkpoint", False)),
             ).to(device)
             _check_model_matches_config(student, config)
         else:

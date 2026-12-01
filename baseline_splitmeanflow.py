@@ -214,17 +214,22 @@ class SplitMeanFlowBaseline(nn.Module):
             return result
 
         # Interval-additivity consistency without backpropagating the target.
+        # The two shorter-interval predictions only build the stop-gradient
+        # target, so they are evaluated under no_grad: this is mathematically
+        # identical to detaching the composed target but frees two forward
+        # graphs (lower activation memory and faster steps).
         r, t = sample_velocity_times(batch_size, device=x0.device, dtype=x0.dtype)
         lam = torch.rand(batch_size, device=x0.device, dtype=x0.dtype)
         s = (1.0 - lam) * t + lam * r
         z_t = self._interpolate(x0, noise, t)
 
-        u_zts = self.student(z_t, s, t, c, **student_kwargs)
-        z_s = z_t - _time_view(t - s, z_t) * u_zts
-        u_zsr = self.student(z_s, r, s, c, **student_kwargs)
-        target = (
-            _time_view(1.0 - lam, z_t) * u_zsr + _time_view(lam, z_t) * u_zts
-        ).detach()
+        with torch.no_grad():
+            u_zts = self.student(z_t, s, t, c, **student_kwargs)
+            z_s = z_t - _time_view(t - s, z_t) * u_zts
+            u_zsr = self.student(z_s, r, s, c, **student_kwargs)
+            target = (
+                _time_view(1.0 - lam, z_t) * u_zsr + _time_view(lam, z_t) * u_zts
+            ).detach()
         u_pred = self.student(z_t, r, t, c, **student_kwargs)
         loss = _mse(u_pred, target)
         result.update(

@@ -1056,6 +1056,110 @@ class IntegralTeacherBoundaryTests(unittest.TestCase):
             )
 
 
+class GradientCheckpointingTests(unittest.TestCase):
+    def make_net(self, grad_checkpoint):
+        torch.manual_seed(309)
+        net = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=2,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.0,
+            num_classes=None,
+            learn_sigma=False,
+            grad_checkpoint=grad_checkpoint,
+        )
+        with torch.no_grad():
+            net.final_layer.linear.weight.normal_(0.0, 0.1)
+            net.final_layer.linear.bias.normal_(0.0, 0.1)
+        return net
+
+    def test_checkpointing_preserves_outputs_and_gradients(self):
+        net_plain = self.make_net(False)
+        net_checkpointed = self.make_net(True)
+        net_checkpointed.load_state_dict(net_plain.state_dict())
+        x0 = torch.rand(2, 1, 4, 4) * 2.0 - 1.0
+        noise = torch.randn_like(x0)
+
+        results = {}
+        for tag, net in (("plain", net_plain), ("checkpointed", net_checkpointed)):
+            trainer = SplitIntegralFlow(
+                student_net=net,
+                device="cpu",
+                channels=1,
+                image_size=4,
+                num_classes=None,
+            )
+            torch.manual_seed(311)
+            loss = trainer.compute_losses(x0, noise=noise)["loss"]
+            loss.backward()
+            results[tag] = {
+                "loss": float(loss),
+                "grads": {
+                    name: parameter.grad.clone()
+                    for name, parameter in net.named_parameters()
+                    if parameter.grad is not None
+                },
+            }
+
+        self.assertAlmostEqual(
+            results["plain"]["loss"], results["checkpointed"]["loss"], places=5
+        )
+        self.assertEqual(
+            set(results["plain"]["grads"]), set(results["checkpointed"]["grads"])
+        )
+        for name, gradient in results["plain"]["grads"].items():
+            self.assertTrue(
+                torch.allclose(
+                    gradient,
+                    results["checkpointed"]["grads"][name],
+                    atol=1e-5,
+                    rtol=1e-4,
+                ),
+                msg=f"gradient mismatch for {name}",
+            )
+
+    def test_checkpointing_only_changes_the_training_path(self):
+        net = self.make_net(True)
+        x = torch.randn(2, 1, 4, 4)
+        r = torch.tensor([0.1, 0.2])
+        t = torch.tensor([0.9, 0.8])
+
+        net.eval()
+        with torch.no_grad():
+            eval_output = net(x, r, t)
+        net.train()
+        train_output = net(x, r, t)
+
+        self.assertTrue(torch.allclose(eval_output, train_output))
+
+
+class BaselineStopGradientTests(unittest.TestCase):
+    def test_consistency_auxiliary_predictions_have_no_autograd_graph(self):
+        student = FakeVelocityStudent(value=1.0)
+        baseline = SplitMeanFlowBaseline(
+            student_net=student,
+            teacher_net=None,
+            device="cpu",
+            channels=1,
+            image_size=2,
+            num_classes=None,
+            flow_ratio=0.0,
+        )
+        x0 = torch.rand(2, 1, 2, 2) * 2.0 - 1.0
+
+        result = baseline.compute_losses(x0, return_parts=True)
+        parts = result["parts"]
+
+        self.assertFalse(parts["u_zts"].requires_grad)
+        self.assertFalse(parts["u_zsr"].requires_grad)
+        self.assertFalse(parts["target"].requires_grad)
+        self.assertTrue(parts["u_pred"].requires_grad)
+
+
 class TrainerSmokeTests(unittest.TestCase):
     def test_two_step_training_writes_metrics_samples_and_checkpoint(self):
         torch.manual_seed(208)

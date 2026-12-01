@@ -35,6 +35,7 @@ MODEL_DEFAULTS = {
     "class_dropout_prob": 0.1,
     "learn_sigma": False,
     "use_cfg_embedding": True,
+    "grad_checkpoint": False,
 }
 
 TRAIN_DEFAULTS = {

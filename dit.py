@@ -125,7 +125,7 @@ class RMSNorm(nn.Module):
         return F.normalize(x, dim=-1) * self.scale * self.g
 
 class DiTBlock(nn.Module):
-    def __init__(self, dim, num_heads, mlp_ratio=4.0):
+    def __init__(self, dim, num_heads, mlp_ratio=4.0, grad_checkpoint=False):
         super().__init__()
         self.norm1 = RMSNorm(dim)
         self.attn = Attention(dim, num_heads=num_heads, qkv_bias=True, qk_norm=True, norm_layer=RMSNorm)
@@ -136,8 +136,11 @@ class DiTBlock(nn.Module):
             in_features=dim, hidden_features=mlp_dim, act_layer=approx_gelu, drop=0
         )
         self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(dim, 6 * dim))
+        # Recompute block activations in backward, trading ~30% compute for a
+        # large activation-memory saving (needed on shared GPUs).
+        self.grad_checkpoint = bool(grad_checkpoint)
 
-    def forward(self, x, c):
+    def _forward_impl(self, x, c):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.adaLN_modulation(c).chunk(6, dim=-1)
         )
@@ -148,6 +151,13 @@ class DiTBlock(nn.Module):
             modulate(self.norm2(x), scale_mlp, shift_mlp)
         )
         return x
+
+    def forward(self, x, c):
+        if self.grad_checkpoint and self.training and torch.is_grad_enabled():
+            from torch.utils.checkpoint import checkpoint
+
+            return checkpoint(self._forward_impl, x, c, use_reentrant=False)
+        return self._forward_impl(x, c)
 
 
 class FinalLayer(nn.Module):
@@ -321,6 +331,7 @@ class SMDiT(nn.Module):
         interval_mode=True,  # New parameter to enable interval mode
         use_cfg_embedding=True,
         output_mode="integral",
+        grad_checkpoint=False,
     ):
         super().__init__()
         if output_mode not in ("integral", "velocity"):
@@ -359,7 +370,8 @@ class SMDiT(nn.Module):
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, dim), requires_grad=False)
         
         self.blocks = nn.ModuleList([
-            DiTBlock(dim, num_heads, mlp_ratio) for _ in range(depth)
+            DiTBlock(dim, num_heads, mlp_ratio, grad_checkpoint=grad_checkpoint)
+            for _ in range(depth)
         ])
         self.final_layer = FinalLayer(dim, patch_size, self.out_channels)
         

@@ -218,6 +218,8 @@ per-GPU batch。
   MNIST 的 FID 是 28→299 放大后的相对数值，不要和 CIFAR 的绝对值混用。
 - 旧的 `train_student*.py` / `train_teacher*.py` / `fid_evaluation.py` 已删除，
   统一改用 `train.py` / `evaluate.py`（旧脚本依赖 comet 且路径写死，无法直接运行）。
+- 共享 GPU 显存紧张时，CIFAR 学生配置默认开启 `model.grad_checkpoint: true`
+  （A/C 同步开启，对照公平；用约 30% 计算换大幅激活显存下降）。若机器空闲可关掉提速。
 
 ## 已完成的代码改动（本次提交）
 

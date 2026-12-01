@@ -222,6 +222,11 @@ sampler; old checkpoints without the marker are rejected instead of silently
 using the wrong interface. The original implementation is a pixel-space DiT and
 does not contain a VAE.
 
+`model.grad_checkpoint: true` (enabled in the CIFAR student configs) recomputes
+block activations in the backward pass: it keeps the same math/gradients but
+trades roughly 30% compute for a large activation-memory saving, which matters
+on shared GPUs.
+
 ## Tests
 
 The lightweight tests use tiny SMDiTs, fake teachers and synthetic data; no
