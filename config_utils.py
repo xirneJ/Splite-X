@@ -54,6 +54,7 @@ TRAIN_DEFAULTS = {
     "sample_cfg_scale": 1.0,
     "save_final": True,
     "log_label_sensitivity": True,
+    "log_parameter_norms": True,
     "deterministic": False,
     "tensorboard": False,
     "comet_project": None,
@@ -63,27 +64,28 @@ METHOD_DEFAULTS = {
     "name": "split_integral",
     "loss_weights": {"global": 1.0, "first": 1.0, "second": 1.0},
     "min_time_gap": 1.0e-4,
+    # Fraction of training paths anchored to the full interval [0, 1] (V3 §4.2).
+    "full_interval_prob": 0.0,
     # SplitMeanFlow baseline only.
     "flow_ratio": 0.5,
     "teacher_checkpoint": None,
-    "teacher_cfg_scale": 3.0,
-    "sigma_min": 1.0e-6,
+    "teacher_cfg_scale": 1.0,
+    "sigma_min": 0.0,
     "use_immiscible": False,
     # Optional warm start from the teacher checkpoint.
     "init_from_teacher": False,
     # Optional SplitMeanFlow-style teacher boundary distillation (integral only).
     "use_teacher_boundary": False,
     "teacher_boundary_weight": 1.0,
-    "teacher_boundary_sigma_min": 1.0e-6,
 }
 
 TEACHER_DEFAULTS = {
-    "sigma_min": 1.0e-6,
-    "lambda_weight": 0.001,
+    "sigma_min": 0.0,
+    "lambda_weight": 0.0,
     "cfg_rate": 0.2,
-    "use_immiscible": True,
+    "use_immiscible": False,
     "immiscible_candidates": 4,
-    "sampling_schedule": "cosine",
+    "sampling_schedule": "linear",
 }
 
 
@@ -259,6 +261,10 @@ def _validate(config: dict) -> None:
     if not 0.0 <= min_time_gap < 0.25:
         raise ValueError("method.min_time_gap must satisfy 0 <= min_time_gap < 0.25")
     method["min_time_gap"] = min_time_gap
+    full_interval_prob = float(method.get("full_interval_prob", 0.0))
+    if not 0.0 <= full_interval_prob <= 1.0:
+        raise ValueError("method.full_interval_prob must be in [0, 1]")
+    method["full_interval_prob"] = full_interval_prob
     if method_name == "split_meanflow":
         if not 0.0 <= float(method.get("flow_ratio", 0.5)) <= 1.0:
             raise ValueError("method.flow_ratio must be in [0, 1]")

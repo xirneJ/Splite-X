@@ -112,6 +112,11 @@ python mnist_digit_eval.py --checkpoints runs/mnist_meanflow/checkpoints/final.p
 
 ## 4. Tier 2：CIFAR-10 主实验（约 12–20 GPU 小时，单卡 24GB 量级）
 
+> **V3 统一协议（推荐）**：配置名不变，输出目录统一改为 `runs/unified_*`
+> （统一路径教师 $\sigma_{\min}=0$、普通 MSE、边界 CFG=1、完整区间锚点
+> $p_f=0.2$、AdamW）。详细符合性检查与命令见
+> [V3_CONFORMANCE.md](V3_CONFORMANCE.md)。以下 `runs/cifar_*` 为旧路径历史结果。
+
 顺序很重要（基线依赖 teacher checkpoint）：
 
 ```bash

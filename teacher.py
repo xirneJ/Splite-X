@@ -161,8 +161,8 @@ class TeacherVelocityObjective(nn.Module):
         return result
 
     @torch.no_grad()
-    def label_sensitivity(self, x0, c, noise=None):
-        """Relative prediction change when labels are rolled (conditioning probe)."""
+    def conditioning_probe(self, x0, c, noise=None):
+        """label_sensitivity + uncond_gap probes (see the integral objective)."""
         if not self.use_cond or c is None:
             return None
         batch = x0.shape[0]
@@ -178,7 +178,26 @@ class TeacherVelocityObjective(nn.Module):
         predicted = self.net(x_t, t, c)
         shifted = self.net(x_t, t, c.roll(1))
         scale = predicted.abs().mean().clamp_min(1e-6)
-        return float(((predicted - shifted).abs().mean() / scale).item())
+        result = {
+            "label_sensitivity": float(
+                ((predicted - shifted).abs().mean() / scale).item()
+            )
+        }
+        try:
+            null_labels = torch.full_like(c, int(self.num_classes))
+            null_prediction = self.net(x_t, t, null_labels)
+            result["uncond_gap"] = float(
+                ((predicted - null_prediction).abs().mean() / scale).item()
+            )
+        except (IndexError, RuntimeError):
+            result["uncond_gap"] = None
+        return result
+
+    @torch.no_grad()
+    def label_sensitivity(self, x0, c, noise=None):
+        """Relative prediction change when labels are rolled (float wrapper)."""
+        probe = self.conditioning_probe(x0, c, noise=noise)
+        return None if probe is None else probe["label_sensitivity"]
 
 
 def load_teacher_model(checkpoint_path, device="cuda") -> nn.Module:

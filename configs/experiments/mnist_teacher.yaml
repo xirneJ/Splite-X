@@ -1,5 +1,5 @@
-# Velocity teacher for MNIST (28x28). Cheap sanity check of the full pipeline.
-name: mnist_teacher
+# Unified-path velocity teacher for MNIST (V3 protocol): sigma_min=0, plain MSE.
+name: unified_mnist_teacher
 role: teacher
 seed: 0
 device: cuda
@@ -21,12 +21,12 @@ model:
   learn_sigma: false
 
 teacher:
-  sigma_min: 1.0e-6
-  lambda_weight: 0.001
+  sigma_min: 0.0
+  lambda_weight: 0.0
   cfg_rate: 0.2
-  use_immiscible: true
+  use_immiscible: false
   immiscible_candidates: 4
-  sampling_schedule: cosine
+  sampling_schedule: linear
 
 train:
   n_steps: 50000
@@ -47,4 +47,4 @@ train:
   comet_project: null
 
 paths:
-  output_dir: runs/mnist_teacher
+  output_dir: runs/unified_mnist_teacher

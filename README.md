@@ -251,7 +251,10 @@ sweep, optional ablations, and what to report back.
 A detailed Chinese experiment report (time conventions, model structure, every
 training objective and detach site, parameter update rules, data pipeline,
 results, failure-mode diagnosis and fixes) is available in
-[REPORT.md](REPORT.md).
+[REPORT.md](REPORT.md). The implementation status of the V3 unified design
+(unified path, `sigma_min=0` teacher, full-interval anchors, AdamW, conditioning
+probes, cond-accuracy evaluation) is tracked in
+[V3_CONFORMANCE.md](V3_CONFORMANCE.md).
 
 ## Main Files
 
@@ -261,7 +264,8 @@ results, failure-mode diagnosis and fixes) is available in
 - `splitmeanflow.py`: Split-Integral Flow loss and sampler.
 - `baseline_splitmeanflow.py`: SplitMeanFlow baseline loss and sampler.
 - `teacher.py`: velocity teacher objective and teacher checkpoint loading.
-- `integral_utils.py`: interval scaling and ordered-time sampling.
+- `integral_utils.py`: interval scaling (FP32) and ordered-time sampling.
+- `classifier_eval.py`: conditional-accuracy evaluation of generated samples.
 - `dit.py`: DiT teacher and SMDiT student (integral or velocity output).
 - `config_utils.py`: objective config and full experiment config loading.
 - `data_utils.py`: dataset/dataloader builders (CIFAR-10, MNIST, synthetic).

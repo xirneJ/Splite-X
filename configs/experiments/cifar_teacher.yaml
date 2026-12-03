@@ -1,8 +1,7 @@
-# Velocity teacher for CIFAR-10 (32x32).
-# The teacher is a rectified-flow DiT; only the SplitMeanFlow baseline uses it
-# (for the zero-interval boundary condition). The Split-Integral Flow student
-# does not use the teacher in its loss.
-name: cifar_teacher
+# Unified-path velocity teacher for CIFAR-10 (V3 protocol).
+# Standard linear path x_t = (1-t) eps + t x0 with sigma_min = 0, plain velocity
+# MSE (no immiscible sampling, no negative-contrast term), linear sampling grid.
+name: unified_cifar_teacher
 role: teacher
 seed: 0
 device: cuda
@@ -11,7 +10,7 @@ dataset:
   name: cifar10
   root: ./data
   image_size: 32
-  batch_size: 128
+  batch_size: 64
   num_workers: 8
 
 model:
@@ -24,12 +23,12 @@ model:
   learn_sigma: false
 
 teacher:
-  sigma_min: 1.0e-6
-  lambda_weight: 0.001
+  sigma_min: 0.0
+  lambda_weight: 0.0
   cfg_rate: 0.2
-  use_immiscible: true
+  use_immiscible: false
   immiscible_candidates: 4
-  sampling_schedule: cosine
+  sampling_schedule: linear
 
 train:
   n_steps: 200000
@@ -50,4 +49,4 @@ train:
   comet_project: null
 
 paths:
-  output_dir: runs/cifar_teacher
+  output_dir: runs/unified_cifar_teacher

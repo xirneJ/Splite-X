@@ -1,5 +1,6 @@
-# Split-Integral Flow on MNIST (28x28).
-name: mnist_integral
+# Split-Integral Flow without teacher boundary (method B, auxiliary) on MNIST,
+# V3 unified protocol.
+name: unified_mnist_integral
 role: student
 seed: 0
 device: cuda
@@ -28,6 +29,7 @@ method:
     first: 1.0
     second: 1.0
   min_time_gap: 1.0e-4
+  full_interval_prob: 0.2
   init_from_teacher: false
   teacher_checkpoint: null
 
@@ -50,4 +52,4 @@ train:
   comet_project: null
 
 paths:
-  output_dir: runs/mnist_integral
+  output_dir: runs/unified_mnist_integral

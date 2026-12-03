@@ -72,7 +72,7 @@ def dataset_config_from_checkpoint(
     return dataset_config
 
 
-def build_evaluator(checkpoint_path, device):
+def build_evaluator(checkpoint_path, device, weights="ema"):
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     model_type = checkpoint_model_type(checkpoint)
     if model_type is None:
@@ -81,7 +81,10 @@ def build_evaluator(checkpoint_path, device):
             "cannot choose the sampling interface"
         )
     arch = architecture_from_checkpoint(checkpoint)
-    state = checkpoint_state_dict(checkpoint)
+    if weights in ("ema", "model") and checkpoint.get(weights) is not None:
+        state = checkpoint[weights]
+    else:
+        state = checkpoint_state_dict(checkpoint)
 
     num_register_tokens = int(arch["num_register_tokens"])
     if model_type == INTEGRAL_MODEL_TYPE:
@@ -335,6 +338,12 @@ def parse_args(argv=None):
     parser.add_argument("--steps", nargs="+", type=int, default=[1, 2, 4])
     parser.add_argument("--cfg-scales", nargs="+", type=float, default=[1.0])
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--weights",
+        choices=["ema", "model", "both"],
+        default="ema",
+        help="Evaluate the EMA weights (default), the online weights, or both",
+    )
     parser.add_argument("--device", default=None)
     parser.add_argument("--stats-dir", default="./fid_stats")
     parser.add_argument("--inception-dim", type=int, default=2048)
@@ -359,73 +368,88 @@ def main(argv=None) -> int:
     )
     inception = None if args.no_fid else build_inception(device, args.inception_dim)
 
+    weight_sets = (
+        ["ema"] if args.weights == "ema"
+        else ["model"] if args.weights == "model"
+        else ["ema", "model"]
+    )
+
     results = []
     for raw_checkpoint in args.checkpoint:
         checkpoint_path = resolve_project_path(raw_checkpoint)
-        evaluator = build_evaluator(checkpoint_path, device)
-        arch = evaluator["arch"]
-        dataset_config = evaluator["dataset_config"]
-        dataset_config["batch_size"] = min(int(args.batch_size), int(args.num_samples))
-        channels = int(arch["in_channels"])
-        num_classes = arch["num_classes"]
-        entry = {
-            "checkpoint": str(checkpoint_path),
-            "model_type": evaluator["model_type"],
-            "dataset": dataset_config["name"],
-            "num_samples": int(args.num_samples),
-            "fid": {},
-        }
+        for weights in weight_sets:
+            evaluator = build_evaluator(checkpoint_path, device, weights=weights)
+            arch = evaluator["arch"]
+            dataset_config = evaluator["dataset_config"]
+            dataset_config["batch_size"] = min(int(args.batch_size), int(args.num_samples))
+            channels = int(arch["in_channels"])
+            num_classes = arch["num_classes"]
+            entry = {
+                "checkpoint": str(checkpoint_path),
+                "weights": weights,
+                "model_type": evaluator["model_type"],
+                "dataset": dataset_config["name"],
+                "num_samples": int(args.num_samples),
+                "fid": {},
+            }
 
-        if not args.no_fid:
-            real_m, real_s = dataset_statistics(
-                dataset_config,
-                int(args.num_samples),
-                int(args.batch_size),
-                device,
-                inception,
-                stats_dir,
-                int(args.inception_dim),
-            )
-            for steps in args.steps:
-                for cfg_scale in args.cfg_scales:
-                    features = generated_statistics(
-                        evaluator["generate"],
-                        int(args.num_samples),
-                        int(args.batch_size),
-                        num_classes,
-                        channels,
-                        int(steps),
-                        float(cfg_scale),
-                        device,
-                        inception,
-                        int(args.seed),
-                    )
-                    fid = compute_fid(real_m, real_s, features)
-                    key = f"{steps}step_cfg{cfg_scale:g}"
-                    entry["fid"][key] = fid
-                    print(f"{Path(checkpoint_path).name} | {key} | FID={fid:.4f}")
-        else:
-            # Generation smoke test: one fixed batch, saved as a grid.
-            torch.manual_seed(int(args.seed))
-            batch = min(int(args.grid_samples), int(args.num_samples))
-            if num_classes is not None:
-                labels = torch.arange(batch, device=device) % int(num_classes)
+            if not args.no_fid:
+                real_m, real_s = dataset_statistics(
+                    dataset_config,
+                    int(args.num_samples),
+                    int(args.batch_size),
+                    device,
+                    inception,
+                    stats_dir,
+                    int(args.inception_dim),
+                )
+                for steps in args.steps:
+                    for cfg_scale in args.cfg_scales:
+                        features = generated_statistics(
+                            evaluator["generate"],
+                            int(args.num_samples),
+                            int(args.batch_size),
+                            num_classes,
+                            channels,
+                            int(steps),
+                            float(cfg_scale),
+                            device,
+                            inception,
+                            int(args.seed),
+                        )
+                        fid = compute_fid(real_m, real_s, features)
+                        key = f"{steps}step_cfg{cfg_scale:g}"
+                        entry["fid"][key] = fid
+                        print(
+                            f"{Path(checkpoint_path).name} [{weights}] | {key} | FID={fid:.4f}"
+                        )
             else:
-                labels = None
-            images = evaluator["generate"](batch, labels, int(args.steps[0]), float(args.cfg_scales[0]))
-            grid_images = to_unit_interval(images).cpu()
-            if grid_images.shape[1] == 1:
-                grid_images = grid_images.repeat(1, 3, 1, 1)
-            grid = make_grid(grid_images, nrow=int(math.ceil(math.sqrt(batch))))
-            grid_path = output_path.parent / f"{_output_stem(checkpoint_path)}_samples.png"
-            grid_path.parent.mkdir(parents=True, exist_ok=True)
-            save_image(grid, grid_path)
-            entry["samples_grid"] = str(grid_path)
-            entry["generate_shape"] = list(images.shape)
-            entry["fid"] = None
-            print(f"{Path(checkpoint_path).name} | generated {tuple(images.shape)} -> {grid_path}")
+                # Generation smoke test: one fixed batch, saved as a grid.
+                torch.manual_seed(int(args.seed))
+                batch = min(int(args.grid_samples), int(args.num_samples))
+                if num_classes is not None:
+                    labels = torch.arange(batch, device=device) % int(num_classes)
+                else:
+                    labels = None
+                images = evaluator["generate"](batch, labels, int(args.steps[0]), float(args.cfg_scales[0]))
+                grid_images = to_unit_interval(images).cpu()
+                if grid_images.shape[1] == 1:
+                    grid_images = grid_images.repeat(1, 3, 1, 1)
+                grid = make_grid(grid_images, nrow=int(math.ceil(math.sqrt(batch))))
+                grid_path = output_path.parent / (
+                    f"{_output_stem(checkpoint_path)}_{weights}_samples.png"
+                )
+                grid_path.parent.mkdir(parents=True, exist_ok=True)
+                save_image(grid, grid_path)
+                entry["samples_grid"] = str(grid_path)
+                entry["generate_shape"] = list(images.shape)
+                entry["fid"] = None
+                print(
+                    f"{Path(checkpoint_path).name} [{weights}] | generated "
+                    f"{tuple(images.shape)} -> {grid_path}"
+                )
 
-        results.append(entry)
+            results.append(entry)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(results, indent=2), encoding="utf-8")

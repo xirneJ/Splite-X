@@ -1,6 +1,8 @@
-# SplitMeanFlow baseline on CIFAR-10 (32x32): mean-velocity output plus
-# teacher distillation for the zero-interval boundary condition.
-name: cifar_meanflow
+# MeanFlow baseline (method A) on CIFAR-10, V3 unified protocol.
+# Same unified teacher/path as the integral student; teacher boundary target uses
+# CFG=1 and the effective (possibly dropped) labels; full-interval anchors match
+# the integral student's sampling.
+name: unified_cifar_meanflow
 role: student
 seed: 0
 device: cuda
@@ -9,7 +11,7 @@ dataset:
   name: cifar10
   root: ./data
   image_size: 32
-  batch_size: 128
+  batch_size: 64
   num_workers: 8
 
 model:
@@ -26,20 +28,18 @@ model:
 method:
   name: split_meanflow
   flow_ratio: 0.5
-  teacher_checkpoint: runs/cifar_teacher/checkpoints/final.pth
-  teacher_cfg_scale: 3.0
-  sigma_min: 1.0e-6
+  teacher_checkpoint: runs/unified_cifar_teacher/checkpoints/final.pth
+  teacher_cfg_scale: 1.0
+  sigma_min: 0.0
   use_immiscible: false
   init_from_teacher: false
   min_time_gap: 1.0e-4
+  full_interval_prob: 0.2
   loss_weights:
     global: 1.0
     first: 1.0
     second: 1.0
 
-# Low weight decay: students start from scratch with zero-initialized adaLN, so a
-# large L2 decay collapses the (initially weakly-supervised) class embedding and
-# the whole conditioning path. 1e-4 matches the MNIST students and the teacher.
 train:
   n_steps: 100000
   lr: 1.0e-4
@@ -59,4 +59,4 @@ train:
   comet_project: null
 
 paths:
-  output_dir: runs/cifar_meanflow
+  output_dir: runs/unified_cifar_meanflow

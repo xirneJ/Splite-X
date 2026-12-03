@@ -221,9 +221,7 @@ def build_student_and_objective(config: dict, device: torch.device):
             teacher_cfg_scale=float(method.get("teacher_cfg_scale", 1.0)),
             use_teacher_boundary=use_teacher_boundary,
             teacher_boundary_weight=float(method.get("teacher_boundary_weight", 1.0)),
-            teacher_boundary_sigma_min=float(
-                method.get("teacher_boundary_sigma_min", 1e-6)
-            ),
+            full_interval_prob=float(method.get("full_interval_prob", 0.0)),
         )
         return student, objective, INTEGRAL_MODEL_TYPE
 
@@ -258,6 +256,7 @@ def build_student_and_objective(config: dict, device: torch.device):
             teacher_cfg_scale=float(method["teacher_cfg_scale"]),
             sigma_min=float(method["sigma_min"]),
             use_immiscible=bool(method["use_immiscible"]),
+            full_interval_prob=float(method.get("full_interval_prob", 0.0)),
         )
         return student, objective, BASELINE_MODEL_TYPE
 
@@ -445,6 +444,7 @@ def main(argv=None) -> int:
                 num_classes=dataset.get("num_classes"),
                 loss_weights=method_config["loss_weights"],
                 min_time_gap=float(method_config["min_time_gap"]),
+                full_interval_prob=float(method_config.get("full_interval_prob", 0.0)),
             )
             model_config = {
                 "image_size": int(dataset["image_size"]),
@@ -471,6 +471,7 @@ def main(argv=None) -> int:
                 teacher_cfg_scale=float(method_config["teacher_cfg_scale"]),
                 sigma_min=float(method_config["sigma_min"]),
                 use_immiscible=bool(method_config["use_immiscible"]),
+                full_interval_prob=float(method_config.get("full_interval_prob", 0.0)),
             )
             model_config = {
                 "image_size": int(dataset["image_size"]),

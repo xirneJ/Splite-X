@@ -49,7 +49,7 @@ class SplitIntegralFlow(nn.Module):
         teacher_cfg_scale: float = 1.0,
         use_teacher_boundary: bool = False,
         teacher_boundary_weight: float = 1.0,
-        teacher_boundary_sigma_min: float = 1e-6,
+        full_interval_prob: float = 0.0,
     ):
         super().__init__()
         self.student = student_net
@@ -76,7 +76,11 @@ class SplitIntegralFlow(nn.Module):
         self.teacher_net = teacher_net
         self.teacher_cfg_scale = float(teacher_cfg_scale)
         self.teacher_boundary_weight = float(teacher_boundary_weight)
-        self.teacher_boundary_sigma_min = float(teacher_boundary_sigma_min)
+        if not 0.0 <= full_interval_prob <= 1.0:
+            raise ValueError("full_interval_prob must be in [0, 1]")
+        # Fraction of training paths that use the full interval [0, 1] instead of
+        # an interior Dirichlet interval, so NFE=1 is directly trained (V3 §4.2).
+        self.full_interval_prob = float(full_interval_prob)
         if self.use_teacher_boundary:
             if teacher_net is None:
                 raise ValueError(
@@ -87,13 +91,28 @@ class SplitIntegralFlow(nn.Module):
             self.teacher_net.eval()
 
     def sample_ordered_times(self, batch_size: int):
-        """Sample r < s < t in [0, 1] for the current training device."""
-        return sample_ordered_times(
+        """Sample r < s < t in [0, 1] for the current training device.
+
+        With probability ``full_interval_prob`` the path is anchored to the full
+        generation interval: r=0, t=1, s~U(0,1).  The remaining paths use the
+        interior Dirichlet sampling with the minimum gap.
+        """
+        r, s, t = sample_ordered_times(
             batch_size,
             device=self.device,
             dtype=torch.float32,
             min_gap=self.min_time_gap,
         )
+        if self.full_interval_prob > 0.0:
+            mask = torch.rand(batch_size, device=self.device) < self.full_interval_prob
+            if bool(mask.any()):
+                r = torch.where(mask, torch.zeros_like(r), r)
+                t = torch.where(mask, torch.ones_like(t), t)
+                s = s.clone()
+                s[mask] = torch.rand(int(mask.sum()), device=self.device).clamp(
+                    self.min_time_gap, 1.0 - self.min_time_gap
+                )
+        return r, s, t
 
     def compute_losses(
         self,
@@ -226,21 +245,20 @@ class SplitIntegralFlow(nn.Module):
         z_tau = (1.0 - tau_view) * x0 + tau_view * noise
         teacher_time = 1.0 - tau
 
+        # The teacher target must use the *effective* labels of the current
+        # training path (V3 §4.7): if the student sample was dropped to the null
+        # condition, the teacher must be queried with the null condition too.
+        y_eff = self._effective_labels(c, force_drop_ids)
         with torch.no_grad():
-            if self.use_cond and c is not None and self.teacher_cfg_scale != 1.0:
+            if self.use_cond and y_eff is not None and self.teacher_cfg_scale != 1.0:
                 teacher_velocity = self.teacher_net.forward_with_cfg(
-                    z_tau, teacher_time, c, self.teacher_cfg_scale
+                    z_tau, teacher_time, y_eff, self.teacher_cfg_scale
                 )
             else:
-                teacher_velocity = self.teacher_net(z_tau, teacher_time, c)
+                teacher_velocity = self.teacher_net(z_tau, teacher_time, y_eff)
 
-        student_kwargs = (
-            {"force_drop_ids": force_drop_ids}
-            if force_drop_ids is not None
-            else {}
-        )
-        g_pred = self.student._forward_mean_velocity(
-            z_tau, tau, tau, c, **student_kwargs
+        g_pred = self.predict_velocity(
+            z_tau, tau, tau, c, force_drop_ids=force_drop_ids
         )
         target = -teacher_velocity
         loss = _mse(g_pred, target)
@@ -253,18 +271,49 @@ class SplitIntegralFlow(nn.Module):
             "target": target,
         }
 
+    def _effective_labels(self, c, force_drop_ids):
+        """Replace dropped labels with the CFG null class index."""
+        if c is None or force_drop_ids is None:
+            return c
+        y_embedder = getattr(self.student, "y_embedder", None)
+        null_index = (
+            int(y_embedder.num_classes)
+            if y_embedder is not None
+            else int(self.num_classes or 0)
+        )
+        return torch.where(
+            force_drop_ids == 1, torch.full_like(c, null_index), c
+        )
+
     def forward(self, x0: torch.Tensor, c: torch.Tensor | None = None):
         result = self.compute_losses(x0, c=c)
         metrics = {name: value.detach() for name, value in result.items()}
         return result["loss"], metrics
 
-    @torch.no_grad()
-    def label_sensitivity(self, x0, c, noise=None):
-        """Relative prediction change when labels are rolled.
+    def predict_velocity(self, z, r, t, c, force_drop_ids=None):
+        """Return the internal mean velocity g_theta (the raw network output)."""
+        kwargs = (
+            {"force_drop_ids": force_drop_ids}
+            if force_drop_ids is not None
+            else {}
+        )
+        return self.student._forward_mean_velocity(z, r, t, c, **kwargs)
 
-        A value close to zero means the network ignores the class condition
-        (e.g. the label embedding collapsed) even though it is conditional.
-        Cheap diagnostic logged during training.
+    def predict_integral(self, z, r, t, c, cfg_scale=None):
+        """Return the external interval integral I_theta = (t - r) g_theta."""
+        scale = self.cfg_scale if cfg_scale is None else float(cfg_scale)
+        if self.use_cond and c is not None and scale != 1.0:
+            return self.student.forward_with_cfg(z, r, t, c, scale)
+        return self.student(z, r, t, c)
+
+    @torch.no_grad()
+    def conditioning_probe(self, x0, c, noise=None):
+        """Cheap probes for a dead conditioning path (V3 §10 Phase 2).
+
+        Returns two relative quantities:
+        * ``label_sensitivity``: output change when labels are rolled;
+        * ``uncond_gap``: output change when labels are replaced by the CFG null.
+        Both are ~0 iff the network ignores the class condition.
         """
         if not self.use_cond or c is None:
             return None
@@ -279,13 +328,34 @@ class SplitIntegralFlow(nn.Module):
         predicted = self.student(z_t, r, t, c)
         shifted = self.student(z_t, r, t, c.roll(1))
         scale = predicted.abs().mean().clamp_min(1e-6)
-        return float(((predicted - shifted).abs().mean() / scale).item())
+        result = {
+            "label_sensitivity": float(
+                ((predicted - shifted).abs().mean() / scale).item()
+            )
+        }
+        try:
+            y_embedder = getattr(self.student, "y_embedder", None)
+            null_index = (
+                int(y_embedder.num_classes)
+                if y_embedder is not None
+                else int(self.num_classes or 0)
+            )
+            null_labels = torch.full_like(c, null_index)
+            null_prediction = self.student(z_t, r, t, null_labels)
+            result["uncond_gap"] = float(
+                ((predicted - null_prediction).abs().mean() / scale).item()
+            )
+        except (IndexError, RuntimeError):
+            result["uncond_gap"] = None
+        return result
 
-    def _predict_integral(self, z, r, t, c, cfg_scale=None):
-        scale = self.cfg_scale if cfg_scale is None else float(cfg_scale)
-        if self.use_cond and c is not None and scale != 1.0:
-            return self.student.forward_with_cfg(z, r, t, c, scale)
-        return self.student(z, r, t, c)
+    @torch.no_grad()
+    def label_sensitivity(self, x0, c, noise=None):
+        """Relative prediction change when labels are rolled (float wrapper)."""
+        probe = self.conditioning_probe(x0, c, noise=noise)
+        return None if probe is None else probe["label_sensitivity"]
+
+    _predict_integral = predict_integral
 
     @torch.no_grad()
     def sample(

@@ -642,6 +642,20 @@ class FakeVelocityTeacher(nn.Module):
         return self.bias * torch.ones_like(x)
 
 
+class FakeRecordingTeacher(FakeVelocityTeacher):
+    """Like FakeVelocityTeacher but also records the class labels it was given."""
+
+    def forward(self, x, t, y=None):
+        self.calls.append(
+            {
+                "x": x.detach().clone(),
+                "t": t.detach().clone(),
+                "y": None if y is None else y.detach().clone(),
+            }
+        )
+        return self.bias * torch.ones_like(x)
+
+
 class FakeVelocityStudent(nn.Module):
     """Velocity student returning a trainable constant tensor."""
 
@@ -940,6 +954,31 @@ class ExperimentConfigTests(unittest.TestCase):
             load_experiment_config(
                 "configs/smoke/integral_cpu.yaml", {"method.name": "meanflow"}
             )
+        with self.assertRaises(ValueError):
+            load_experiment_config(
+                "configs/smoke/integral_cpu.yaml",
+                {"method.full_interval_prob": 2.0},
+            )
+
+    def test_unified_protocol_configs(self):
+        teacher = load_experiment_config("configs/experiments/cifar_teacher.yaml")
+        self.assertEqual(teacher["teacher"]["sigma_min"], 0.0)
+        self.assertEqual(teacher["teacher"]["lambda_weight"], 0.0)
+        self.assertFalse(teacher["teacher"]["use_immiscible"])
+        self.assertEqual(teacher["teacher"]["sampling_schedule"], "linear")
+        self.assertEqual(teacher["train"]["weight_decay"], 1.0e-4)
+
+        for path in (
+            "configs/experiments/cifar_meanflow.yaml",
+            "configs/experiments/cifar_integral_teacher.yaml",
+            "configs/experiments/mnist_meanflow.yaml",
+            "configs/experiments/mnist_integral_teacher.yaml",
+        ):
+            config = load_experiment_config(path)
+            self.assertEqual(config["method"]["full_interval_prob"], 0.2)
+            self.assertEqual(config["method"]["teacher_cfg_scale"], 1.0)
+            self.assertEqual(config["method"]["sigma_min"], 0.0)
+            self.assertEqual(config["train"]["weight_decay"], 1.0e-4)
 
     def test_all_experiment_configs_load(self):
         for path in (
@@ -1097,7 +1136,7 @@ class GradientCheckpointingTests(unittest.TestCase):
             loss = trainer.compute_losses(x0, noise=noise)["loss"]
             loss.backward()
             results[tag] = {
-                "loss": float(loss),
+                "loss": float(loss.detach()),
                 "grads": {
                     name: parameter.grad.clone()
                     for name, parameter in net.named_parameters()
@@ -1253,6 +1292,125 @@ class ConditionalFakeVelocityStudent(nn.Module):
         return label * torch.ones_like(x)
 
 
+class UnifiedProtocolTests(unittest.TestCase):
+    def test_integral_full_interval_anchor(self):
+        torch.manual_seed(500)
+        student = FakeIntegralModel(scale=0.25)
+        trainer = SplitIntegralFlow(
+            student_net=student,
+            device="cpu",
+            channels=1,
+            image_size=2,
+            num_classes=None,
+            full_interval_prob=1.0,
+        )
+        r, s, t = trainer.sample_ordered_times(8)
+        self.assertTrue(torch.allclose(r, torch.zeros(8)))
+        self.assertTrue(torch.allclose(t, torch.ones(8)))
+        self.assertTrue(bool(((s > 0) & (s < 1)).all()))
+
+    def test_baseline_full_interval_anchor(self):
+        torch.manual_seed(501)
+        student = FakeVelocityStudent(value=1.0)
+        baseline = SplitMeanFlowBaseline(
+            student_net=student,
+            teacher_net=None,
+            device="cpu",
+            channels=1,
+            image_size=2,
+            num_classes=None,
+            flow_ratio=0.0,
+            full_interval_prob=1.0,
+        )
+        x0 = torch.rand(2, 1, 2, 2) * 2.0 - 1.0
+        parts = baseline.compute_losses(x0, return_parts=True)["parts"]
+        self.assertTrue(torch.allclose(parts["r"], torch.zeros(2)))
+        self.assertTrue(torch.allclose(parts["t"], torch.ones(2)))
+
+    def test_interval_scaling_is_float32(self):
+        velocity = torch.ones(2, 1, 2, 2, dtype=torch.bfloat16)
+        r = torch.tensor([0.1, 0.2])
+        t = torch.tensor([0.9, 0.8])
+
+        integral = mean_velocity_to_integral(velocity, r, t)
+
+        self.assertEqual(integral.dtype, torch.float32)
+        self.assertTrue(
+            torch.allclose(integral[:, 0, 0, 0], torch.tensor([0.8, 0.6]), atol=1e-6)
+        )
+
+
+class TeacherBoundaryLabelTests(unittest.TestCase):
+    def test_boundary_target_uses_effective_labels(self):
+        torch.manual_seed(502)
+        student = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=1.0,
+            num_classes=2,
+            learn_sigma=False,
+            output_mode="integral",
+        )
+        teacher = FakeRecordingTeacher(value=0.5)
+        trainer = SplitIntegralFlow(
+            student_net=student,
+            device="cpu",
+            channels=1,
+            image_size=4,
+            num_classes=2,
+            teacher_net=teacher,
+            teacher_cfg_scale=1.0,
+            use_teacher_boundary=True,
+        )
+        labels = torch.tensor([0, 1])
+
+        trainer.compute_losses(torch.rand(2, 1, 4, 4) * 2.0 - 1.0, c=labels)
+
+        teacher_labels = teacher.calls[-1]["y"]
+        self.assertIsNotNone(teacher_labels)
+        # label dropout probability is 1.0 -> every label must become the null class
+        self.assertTrue(torch.equal(teacher_labels, torch.full((2,), 2)))
+
+
+class ConditioningProbeTests(unittest.TestCase):
+    def test_probe_returns_expected_keys(self):
+        torch.manual_seed(503)
+        net = SMDiT(
+            input_size=4,
+            patch_size=2,
+            in_channels=1,
+            dim=16,
+            depth=1,
+            num_heads=2,
+            num_register_tokens=0,
+            class_dropout_prob=0.0,
+            num_classes=2,
+            learn_sigma=False,
+            output_mode="integral",
+        )
+        trainer = SplitIntegralFlow(
+            student_net=net,
+            device="cpu",
+            channels=1,
+            image_size=4,
+            num_classes=2,
+        )
+        probe = trainer.conditioning_probe(
+            torch.rand(4, 1, 4, 4) * 2.0 - 1.0, torch.tensor([0, 1, 0, 1])
+        )
+
+        self.assertIsNotNone(probe)
+        self.assertIn("label_sensitivity", probe)
+        self.assertIn("uncond_gap", probe)
+        # at initialization the adaLN conditioning path is exactly zero
+        self.assertAlmostEqual(probe["label_sensitivity"], 0.0, places=5)
+
+
 class TrainerSmokeTests(unittest.TestCase):
     def test_two_step_training_writes_metrics_samples_and_checkpoint(self):
         torch.manual_seed(208)
@@ -1341,6 +1499,7 @@ class TrainerSmokeTests(unittest.TestCase):
             )
             final_step = trainer.run()
             self.assertEqual(final_step, 2)
+            self.assertIsInstance(trainer.optimizer, torch.optim.AdamW)
             self.assertTrue(os.path.isfile(os.path.join(scratch, "metrics.jsonl")))
             self.assertTrue(os.path.isfile(os.path.join(scratch, "checkpoints", "final.pth")))
             self.assertTrue(os.path.isfile(os.path.join(scratch, "resolved_config.yaml")))

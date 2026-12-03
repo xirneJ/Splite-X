@@ -74,13 +74,16 @@ class SplitMeanFlowBaseline(nn.Module):
         num_classes: int | None = 10,
         flow_ratio: float = 0.5,
         teacher_cfg_scale: float = 1.0,
-        sigma_min: float = 1e-6,
+        sigma_min: float = 0.0,
         cfg_scale: float = 1.0,
         use_immiscible: bool = False,
+        full_interval_prob: float = 0.0,
     ):
         super().__init__()
         if not 0.0 <= flow_ratio <= 1.0:
             raise ValueError("flow_ratio must be in [0, 1]")
+        if not 0.0 <= full_interval_prob <= 1.0:
+            raise ValueError("full_interval_prob must be in [0, 1]")
         if teacher_net is None and flow_ratio > 0.0:
             raise ValueError(
                 "SplitMeanFlow baseline requires a teacher network for the "
@@ -98,6 +101,9 @@ class SplitMeanFlowBaseline(nn.Module):
         self.sigma_min = float(sigma_min)
         self.cfg_scale = float(cfg_scale)
         self.use_immiscible = bool(use_immiscible)
+        # Fraction of consistency paths anchored to the full interval r=0, t=1
+        # (matches the integral student's full-interval anchors, V3 §4.2).
+        self.full_interval_prob = float(full_interval_prob)
 
         if self.teacher is not None:
             for parameter in self.teacher.parameters():
@@ -152,6 +158,20 @@ class SplitMeanFlowBaseline(nn.Module):
             ).long()
         return None
 
+    def _effective_labels(self, c, force_drop_ids):
+        """Replace dropped labels with the CFG null class index."""
+        if c is None or force_drop_ids is None:
+            return c
+        y_embedder = getattr(unwrap_model(self.student), "y_embedder", None)
+        null_index = (
+            int(y_embedder.num_classes)
+            if y_embedder is not None
+            else int(self.num_classes or 0)
+        )
+        return torch.where(
+            force_drop_ids == 1, torch.full_like(c, null_index), c
+        )
+
     # ----------------------------------------------------------------- objective
     def compute_losses(
         self,
@@ -187,13 +207,15 @@ class SplitMeanFlowBaseline(nn.Module):
         if use_boundary:
             t = torch.rand(batch_size, device=x0.device)
             z_t = self._interpolate(x0, noise, t)
+            # Teacher target must use the effective (possibly dropped) labels.
+            y_eff = self._effective_labels(c, force_drop_ids)
             with torch.no_grad():
-                if self.use_cond and c is not None and self.teacher_cfg_scale != 1.0:
+                if self.use_cond and y_eff is not None and self.teacher_cfg_scale != 1.0:
                     teacher_velocity = self.teacher.forward_with_cfg(
-                        z_t, t, c, self.teacher_cfg_scale
+                        z_t, t, y_eff, self.teacher_cfg_scale
                     )
                 else:
-                    teacher_velocity = self.teacher(z_t, t, c)
+                    teacher_velocity = self.teacher(z_t, t, y_eff)
             # Boundary condition u(z_t, t, t) == v_teacher(z_t, t).
             u_pred = self.student(z_t, t, t, c, **student_kwargs)
             loss = _mse(u_pred, teacher_velocity)
@@ -219,6 +241,11 @@ class SplitMeanFlowBaseline(nn.Module):
         # identical to detaching the composed target but frees two forward
         # graphs (lower activation memory and faster steps).
         r, t = sample_velocity_times(batch_size, device=x0.device, dtype=x0.dtype)
+        if self.full_interval_prob > 0.0:
+            mask = torch.rand(batch_size, device=x0.device) < self.full_interval_prob
+            if bool(mask.any()):
+                r = torch.where(mask, torch.zeros_like(r), r)
+                t = torch.where(mask, torch.ones_like(t), t)
         lam = torch.rand(batch_size, device=x0.device, dtype=x0.dtype)
         s = (1.0 - lam) * t + lam * r
         z_t = self._interpolate(x0, noise, t)
@@ -256,8 +283,8 @@ class SplitMeanFlowBaseline(nn.Module):
 
     # ------------------------------------------------------------------ sampling
     @torch.no_grad()
-    def label_sensitivity(self, x0, c, noise=None):
-        """Relative prediction change when labels are rolled (conditioning probe)."""
+    def conditioning_probe(self, x0, c, noise=None):
+        """label_sensitivity + uncond_gap probes (see the integral objective)."""
         if not self.use_cond or c is None:
             return None
         batch = x0.shape[0]
@@ -270,7 +297,31 @@ class SplitMeanFlowBaseline(nn.Module):
         predicted = self.student(z_t, r, t, c)
         shifted = self.student(z_t, r, t, c.roll(1))
         scale = predicted.abs().mean().clamp_min(1e-6)
-        return float(((predicted - shifted).abs().mean() / scale).item())
+        result = {
+            "label_sensitivity": float(
+                ((predicted - shifted).abs().mean() / scale).item()
+            )
+        }
+        try:
+            y_embedder = getattr(unwrap_model(self.student), "y_embedder", None)
+            null_index = (
+                int(y_embedder.num_classes)
+                if y_embedder is not None
+                else int(self.num_classes or 0)
+            )
+            null_prediction = self.student(z_t, r, t, torch.full_like(c, null_index))
+            result["uncond_gap"] = float(
+                ((predicted - null_prediction).abs().mean() / scale).item()
+            )
+        except (IndexError, RuntimeError):
+            result["uncond_gap"] = None
+        return result
+
+    @torch.no_grad()
+    def label_sensitivity(self, x0, c, noise=None):
+        """Relative prediction change when labels are rolled (float wrapper)."""
+        probe = self.conditioning_probe(x0, c, noise=noise)
+        return None if probe is None else probe["label_sensitivity"]
 
     @torch.no_grad()
     def _predict_velocity(self, z, r, t, c, cfg_scale=None):

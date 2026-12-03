@@ -260,7 +260,9 @@ class Trainer:
         parameters = [p for p in unwrap_model(self.model).parameters() if p.requires_grad]
         if not parameters:
             raise ValueError("model has no trainable parameters")
-        return torch.optim.Adam(
+        # AdamW: decoupled weight decay, as required by the unified protocol
+        # (report V3 §5.6); used identically for teacher / baseline / integral.
+        return torch.optim.AdamW(
             parameters,
             lr=float(self.train_config["lr"]),
             weight_decay=float(self.train_config["weight_decay"]),
@@ -462,16 +464,40 @@ class Trainer:
                 metrics["loss"] = metrics.get("loss", float(loss.detach().float().cpu()))
                 metrics["grad_norm"] = grad_norm
                 metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
-                if (
-                    self.train_config.get("log_label_sensitivity", True)
-                    and c is not None
-                    and hasattr(self.objective, "label_sensitivity")
-                ):
+                if self.train_config.get("log_label_sensitivity", True) and c is not None:
+                    probe = None
                     try:
-                        sensitivity = self.objective.label_sensitivity(x0, c)
-                        if sensitivity is not None:
-                            metrics["label_sensitivity"] = float(sensitivity)
+                        if hasattr(self.objective, "conditioning_probe"):
+                            probe = self.objective.conditioning_probe(x0, c)
+                        elif hasattr(self.objective, "label_sensitivity"):
+                            value = self.objective.label_sensitivity(x0, c)
+                            if value is not None:
+                                probe = {"label_sensitivity": value}
                     except Exception:  # the probe must never break training
+                        probe = None
+                    if probe:
+                        for key, value in probe.items():
+                            if value is not None:
+                                metrics[key] = float(value)
+                if self.train_config.get("log_parameter_norms", True):
+                    try:
+                        named = dict(unwrap_model(self.model).named_parameters())
+                        y_embedding = named.get("y_embedder.embedding.weight")
+                        if y_embedding is not None:
+                            metrics["y_emb_std"] = float(
+                                y_embedding.detach().float().std()
+                            )
+                            metrics["y_emb_norm"] = float(
+                                y_embedding.detach().float().norm()
+                            )
+                        adaln = [
+                            parameter.detach().float().norm()
+                            for name, parameter in named.items()
+                            if "adaLN_modulation" in name
+                        ]
+                        if adaln:
+                            metrics["adaln_norm"] = float(torch.stack(adaln).mean())
+                    except Exception:  # never break training on a diagnostic
                         pass
                 now = time.time()
                 metrics["seconds"] = now - last_time

@@ -18,14 +18,18 @@ def _expand_interval(r, t, reference):
         raise ValueError(
             f"time batch size {r.shape[0]} does not match tensor batch size {reference.shape[0]}"
         )
-    return (t - r).to(dtype=reference.dtype, device=reference.device).reshape(
+    return (t - r).to(dtype=torch.float32, device=reference.device).reshape(
         -1, *([1] * (reference.ndim - 1))
     )
 
 
 def mean_velocity_to_integral(mean_velocity, r, t):
-    """Convert predicted mean velocity g(z, r, t) to integral (t-r)g."""
-    return mean_velocity * _expand_interval(r, t, mean_velocity)
+    """Convert predicted mean velocity g(z, r, t) to the FP32 integral (t-r)g.
+
+    Interval lengths are deliberately kept in FP32 (even under bf16 autocast) so
+    that small ``t - r`` values are not rounded to zero (report V3 §5.8).
+    """
+    return mean_velocity.float() * _expand_interval(r, t, mean_velocity)
 
 
 def sample_ordered_times(
