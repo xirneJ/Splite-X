@@ -1160,6 +1160,99 @@ class BaselineStopGradientTests(unittest.TestCase):
         self.assertTrue(parts["u_pred"].requires_grad)
 
 
+class ConditionalFakeIntegralModel(nn.Module):
+    """Interval-integral model whose output depends on the class label."""
+
+    def __init__(self, scale=0.25, classes=5):
+        super().__init__()
+        self.scale = nn.Parameter(torch.tensor(float(scale)))
+        self.embedding = nn.Parameter(torch.randn(classes, 1))
+
+    def forward(self, x, r, t, y=None):
+        interval = (t - r).reshape(-1, *([1] * (x.ndim - 1)))
+        label = self.embedding[y].reshape(-1, *([1] * (x.ndim - 1)))
+        return (self.scale + label) * interval * torch.ones_like(x)
+
+
+class LabelSensitivityTests(unittest.TestCase):
+    def test_conditional_model_has_nonzero_sensitivity(self):
+        torch.manual_seed(400)
+        student = ConditionalFakeIntegralModel()
+        trainer = SplitIntegralFlow(
+            student_net=student,
+            device="cpu",
+            channels=1,
+            image_size=2,
+            num_classes=5,
+        )
+        x0 = torch.rand(4, 1, 2, 2)
+        labels = torch.tensor([0, 1, 2, 3])
+
+        sensitivity = trainer.label_sensitivity(x0, labels)
+
+        self.assertIsNotNone(sensitivity)
+        self.assertGreater(sensitivity, 0.0)
+
+    def test_label_independent_model_has_zero_sensitivity(self):
+        torch.manual_seed(401)
+        student = FakeIntegralModel(scale=0.25)
+        trainer = SplitIntegralFlow(
+            student_net=student,
+            device="cpu",
+            channels=1,
+            image_size=2,
+            num_classes=5,
+        )
+        x0 = torch.rand(4, 1, 2, 2)
+        labels = torch.tensor([0, 1, 2, 3])
+
+        self.assertAlmostEqual(
+            trainer.label_sensitivity(x0, labels), 0.0, places=6
+        )
+
+    def test_single_sample_or_missing_labels_return_none(self):
+        torch.manual_seed(402)
+        student = ConditionalFakeIntegralModel()
+        trainer = SplitIntegralFlow(
+            student_net=student,
+            device="cpu",
+            channels=1,
+            image_size=2,
+            num_classes=5,
+        )
+        self.assertIsNone(trainer.label_sensitivity(torch.rand(1, 1, 2, 2), torch.tensor([0])))
+        self.assertIsNone(trainer.label_sensitivity(torch.rand(2, 1, 2, 2), None))
+
+    def test_baseline_label_sensitivity(self):
+        torch.manual_seed(403)
+        student = ConditionalFakeVelocityStudent()
+        baseline = SplitMeanFlowBaseline(
+            student_net=student,
+            teacher_net=None,
+            device="cpu",
+            channels=1,
+            image_size=2,
+            num_classes=5,
+            flow_ratio=0.0,
+        )
+        x0 = torch.rand(4, 1, 2, 2)
+        labels = torch.tensor([0, 1, 2, 3])
+
+        self.assertGreater(baseline.label_sensitivity(x0, labels), 0.0)
+
+
+class ConditionalFakeVelocityStudent(nn.Module):
+    """Velocity model whose output depends on the class label."""
+
+    def __init__(self, classes=5):
+        super().__init__()
+        self.embedding = nn.Parameter(torch.randn(classes, 1))
+
+    def forward(self, x, r, t=None, y=None, force_drop_ids=None):
+        label = self.embedding[y].reshape(-1, *([1] * (x.ndim - 1)))
+        return label * torch.ones_like(x)
+
+
 class TrainerSmokeTests(unittest.TestCase):
     def test_two_step_training_writes_metrics_samples_and_checkpoint(self):
         torch.manual_seed(208)
@@ -1257,6 +1350,7 @@ class TrainerSmokeTests(unittest.TestCase):
                 first_record = json.loads(handle.readline())
             self.assertEqual(first_record["step"], 0)
             self.assertIn("loss", first_record)
+            self.assertIn("label_sensitivity", first_record)
 
             # The saved checkpoint must be loadable by the inference path.
             inference = DiTInference(

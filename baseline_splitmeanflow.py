@@ -256,6 +256,23 @@ class SplitMeanFlowBaseline(nn.Module):
 
     # ------------------------------------------------------------------ sampling
     @torch.no_grad()
+    def label_sensitivity(self, x0, c, noise=None):
+        """Relative prediction change when labels are rolled (conditioning probe)."""
+        if not self.use_cond or c is None:
+            return None
+        batch = x0.shape[0]
+        if batch < 2:
+            return None
+        if noise is None:
+            noise = torch.randn_like(x0)
+        r, t = sample_velocity_times(batch, device=x0.device, dtype=x0.dtype)
+        z_t = self._interpolate(x0, noise, t)
+        predicted = self.student(z_t, r, t, c)
+        shifted = self.student(z_t, r, t, c.roll(1))
+        scale = predicted.abs().mean().clamp_min(1e-6)
+        return float(((predicted - shifted).abs().mean() / scale).item())
+
+    @torch.no_grad()
     def _predict_velocity(self, z, r, t, c, cfg_scale=None):
         scale = self.cfg_scale if cfg_scale is None else float(cfg_scale)
         if self.use_cond and c is not None and scale != 1.0:

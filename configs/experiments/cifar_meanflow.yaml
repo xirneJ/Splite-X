@@ -37,10 +37,13 @@ method:
     first: 1.0
     second: 1.0
 
+# Low weight decay: students start from scratch with zero-initialized adaLN, so a
+# large L2 decay collapses the (initially weakly-supervised) class embedding and
+# the whole conditioning path. 1e-4 matches the MNIST students and the teacher.
 train:
   n_steps: 100000
   lr: 1.0e-4
-  weight_decay: 0.01
+  weight_decay: 1.0e-4
   grad_clip: 1.0
   amp_dtype: bf16
   ema_decay: 0.9999

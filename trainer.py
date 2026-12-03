@@ -462,6 +462,17 @@ class Trainer:
                 metrics["loss"] = metrics.get("loss", float(loss.detach().float().cpu()))
                 metrics["grad_norm"] = grad_norm
                 metrics["lr"] = float(self.optimizer.param_groups[0]["lr"])
+                if (
+                    self.train_config.get("log_label_sensitivity", True)
+                    and c is not None
+                    and hasattr(self.objective, "label_sensitivity")
+                ):
+                    try:
+                        sensitivity = self.objective.label_sensitivity(x0, c)
+                        if sensitivity is not None:
+                            metrics["label_sensitivity"] = float(sensitivity)
+                    except Exception:  # the probe must never break training
+                        pass
                 now = time.time()
                 metrics["seconds"] = now - last_time
                 last_time = now

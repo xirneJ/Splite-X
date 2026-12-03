@@ -160,6 +160,26 @@ class TeacherVelocityObjective(nn.Module):
             }
         return result
 
+    @torch.no_grad()
+    def label_sensitivity(self, x0, c, noise=None):
+        """Relative prediction change when labels are rolled (conditioning probe)."""
+        if not self.use_cond or c is None:
+            return None
+        batch = x0.shape[0]
+        if batch < 2:
+            return None
+        if noise is None:
+            noise = self._sample_noise(x0)
+        t = torch.rand(batch, device=x0.device)
+        view = lambda value: value.reshape(-1, *([1] * (x0.ndim - 1)))
+        alpha = view(t).to(x0.dtype)
+        sigma = view(1.0 - (1.0 - self.sigma_min) * t).to(x0.dtype)
+        x_t = sigma * noise + alpha * x0
+        predicted = self.net(x_t, t, c)
+        shifted = self.net(x_t, t, c.roll(1))
+        scale = predicted.abs().mean().clamp_min(1e-6)
+        return float(((predicted - shifted).abs().mean() / scale).item())
+
 
 def load_teacher_model(checkpoint_path, device="cuda") -> nn.Module:
     """Load a frozen teacher DiT from a teacher checkpoint produced by :mod:`train`."""

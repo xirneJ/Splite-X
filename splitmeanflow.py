@@ -258,6 +258,29 @@ class SplitIntegralFlow(nn.Module):
         metrics = {name: value.detach() for name, value in result.items()}
         return result["loss"], metrics
 
+    @torch.no_grad()
+    def label_sensitivity(self, x0, c, noise=None):
+        """Relative prediction change when labels are rolled.
+
+        A value close to zero means the network ignores the class condition
+        (e.g. the label embedding collapsed) even though it is conditional.
+        Cheap diagnostic logged during training.
+        """
+        if not self.use_cond or c is None:
+            return None
+        batch = x0.shape[0]
+        if batch < 2:
+            return None
+        if noise is None:
+            noise = torch.randn_like(x0)
+        r, s, t = self.sample_ordered_times(batch)
+        t_view = _broadcast_time(t, x0)
+        z_t = (1.0 - t_view) * x0 + t_view * noise
+        predicted = self.student(z_t, r, t, c)
+        shifted = self.student(z_t, r, t, c.roll(1))
+        scale = predicted.abs().mean().clamp_min(1e-6)
+        return float(((predicted - shifted).abs().mean() / scale).item())
+
     def _predict_integral(self, z, r, t, c, cfg_scale=None):
         scale = self.cfg_scale if cfg_scale is None else float(cfg_scale)
         if self.use_cond and c is not None and scale != 1.0:

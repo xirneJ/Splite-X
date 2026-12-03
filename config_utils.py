@@ -53,6 +53,7 @@ TRAIN_DEFAULTS = {
     "sample_steps": [1, 2, 4],
     "sample_cfg_scale": 1.0,
     "save_final": True,
+    "log_label_sensitivity": True,
     "deterministic": False,
     "tensorboard": False,
     "comet_project": None,
