@@ -248,6 +248,11 @@ See [EXPERIMENT.md](EXPERIMENT.md) for the staged plan: CPU smoke test, MNIST
 sanity run, CIFAR-10 main comparison (teacher -> baseline vs integral), FID
 sweep, optional ablations, and what to report back.
 
+A detailed Chinese experiment report (time conventions, model structure, every
+training objective and detach site, parameter update rules, data pipeline,
+results, failure-mode diagnosis and fixes) is available in
+[REPORT.md](REPORT.md).
+
 ## Main Files
 
 - `train.py`: unified entry point (`role=teacher|student`, `--config`).
