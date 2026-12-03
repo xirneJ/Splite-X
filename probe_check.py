@@ -86,7 +86,20 @@ def summarize(path) -> tuple[list[str], list[str]]:
         if first is None:
             continue
         print(f"  {key:<16} first={first:.4f}  last={last:.4f}")
-        if key != "loss_boundary" and not last < first * 1.05:
+        if key == "loss_boundary":
+            continue
+        if key == "loss_second":
+            # The L2 target is stopgrad(I0 - I1): at initialization I0=I1=0, so
+            # this loss starts at exactly 0 and can only grow.  Flag it only if
+            # it becomes comparable to the main integral losses (or explodes).
+            global_first, global_last, _ = _first_last(records, "loss_global")
+            reference = global_last if global_last is not None else 1.0
+            if last > max(5e-2, 0.5 * reference):
+                concerns.append(
+                    f"loss_second grew to {last:.4f} (large vs loss_global {reference:.4f})"
+                )
+            continue
+        if not last < first * 1.05:
             concerns.append(f"{key} did not decrease (first={first:.4f}, last={last:.4f})")
 
     for key in ("label_sensitivity", "uncond_gap"):
