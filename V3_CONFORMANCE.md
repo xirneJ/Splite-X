@@ -49,11 +49,12 @@
 | 生成：$z_1\sim N(0,I)$、$z_r=z_t-I$、clamp、终点 $z_0=x_0$ | `SplitIntegralFlow.sample` | ✅ |
 | CFG on integral | `SMDiT.forward_with_cfg` | ✅ |
 | 条件监控：类别敏感度、cond/uncond 差异、嵌入范数、adaLN 范数 | `conditioning_probe` + `trainer` 每 log 记录 `label_sensitivity`、`uncond_gap`、`y_emb_std/norm`、`adaln_norm` | ✅ 本次修改 |
-| 3000-step 学生 probe | 运行手册 §5（本文件） | ✅ 命令 |
+| 3000-step 学生 probe | 运行手册 §5（本文件）；`probe_check.py` 多指标体检 | ✅ 命令 + 脚本 |
+| 教师 checkpoint 协议校验（防止误用旧教师） | `train.teacher_protocol_info` / `enforce_teacher_protocol`；启动打印实际路径 | ✅ 新增 |
 | cond_acc 评估 | `classifier_eval.py`（MNIST/CIFAR 通用） | ✅ 新增 |
 | online vs EMA 分开评估 | `evaluate.py --weights {ema,model,both}` | ✅ 本次修改 |
 | 分项 loss 记录 | `metrics.jsonl`：`loss_global/first/second/boundary` | ✅ |
-| 旧结果标记为历史 | `runs/_archive/`；`runs/cifar_*` 为旧路径结果 | ✅ |
+| 旧结果标记为历史 | 移动到 `runs/_archive/<name>_legacy_<date>/`（不删除） | ✅ 流程 |
 | 多 seed、Phase 5 计算预算对齐、完整消融矩阵 | — | ⏳ 主结果出来后进行 |
 
 ---
@@ -71,11 +72,18 @@
    训练日志另记录 `y_emb_std`、`y_emb_norm`、`adaln_norm`。
 6. **`evaluate.py --weights`**：支持 EMA / online / 两者。
 7. **新增 `classifier_eval.py`**：条件准确率（MNIST/CIFAR）。
-8. **配置升级**：`configs/experiments/{mnist,cifar}_*` 全部改为 V3 统一协议
-   （$\sigma_{\min}=0$、普通 MSE 教师、CFG=1 边界、$p_f=0.2$、AdamW wd=1e-4），
-   输出目录统一为 `runs/unified_*`。
-9. **测试**：新增统一协议、完整区间锚点、FP32 缩放、边界标签一致性、条件探针、
-   AdamW 类型、配置协议断言；共 **56 个测试全部通过**。
+8. **教师协议守卫**：`teacher_protocol_info` / `enforce_teacher_protocol` 读取教师
+   checkpoint 的 `experiment_config.teacher`，拒绝 `sigma_min != 0` 或
+   `lambda_weight != 0` 的旧教师；启动时打印实际加载的教师路径。
+   （`method.allow_legacy_teacher: true` 可为兼容性实验显式放行。）
+9. **`probe_check.py`**：probe 多指标体检（label_sensitivity、uncond_gap、
+   y_emb_std/norm、adaln_norm、各支 loss、grad_norm、NaN），阈值仅作启发式，
+   要求综合判断。
+10. **配置升级**：`configs/experiments/{mnist,cifar}_*` 全部改为 V3 统一协议
+    （$\sigma_{\min}=0$、普通 MSE 教师、CFG=1 边界、$p_f=0.2$、AdamW wd=1e-4），
+    输出目录统一为 `runs/unified_*`。
+11. **测试**：新增统一协议、完整区间锚点、FP32 缩放、边界标签一致性、条件探针、
+    AdamW 类型、教师协议守卫、配置协议断言；共 **58 个测试全部通过**。
 
 ---
 
@@ -92,14 +100,21 @@
    内建到训练循环（建议在 probe 阶段用独立脚本/一次性计算）。若需要，我可以补
    `train.log_branch_grad_norms` 开关（probe 时开启）。
 4. **多 seed / Phase 5 / 消融矩阵**：第一轮先以单 seed 完成主对照（A vs C）与 probe；
-   这些按报告第十、十二部分的顺序在拿到主结果后补。
+   这些按报告第十、十二部分的顺序在拿到主结果后补。单 seed 结果只作初步证据。
 5. **B（无 teacher）**：仅作辅助诊断，排在 A/C 之后，不参与主比较。
-6. **旧 checkpoint 全部作废**：旧教师（$\sigma_{\min}=10^{-6}$ + immiscible + 负样本项）
-   不符合统一路径，主实验重新训练统一教师；旧 CIFAR 结果（条件塌缩）只作为历史记录。
+6. **旧 checkpoint / 旧实验目录**：旧教师（$\sigma_{\min}=10^{-6}$ + immiscible + 负样本项）
+   不符合统一路径，主实验重新训练统一教师。**旧实验目录不删除**，统一移动到
+   `runs/_archive/<name>_legacy_<date>/` 归档，保留日志、配置与 checkpoint 供历史查询
+   （见 §5 第 0 步）。
+7. **probe 通过标准是多指标综合判断**，不是单一阈值：`probe_check.py` 的数值阈值
+   （如 `label_sensitivity < 1e-3`）只是启发式提示；最终需要看趋势组合、各支 loss、
+   `uncond_gap`、嵌入范数、adaLN 范数和 NaN 情况一起判断。
 
 ---
 
 ## 5. 服务器运行顺序（V3 协议）
+
+### Phase 0：更新代码 + 归档旧实验（不删除）
 
 ```bash
 cd ~/qiangchen/Splite-X
@@ -108,6 +123,29 @@ git pull origin main
 # 环境变量：显存碎片 + 项目内临时目录
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TMPDIR=$(pwd)/.tmp && mkdir -p .tmp
+
+# 旧协议实验目录统一归档（保留日志/配置/checkpoint，不删除）
+mkdir -p runs/_archive
+for d in cifar_teacher cifar_meanflow cifar_integral_teacher cifar_integral \
+         mnist_teacher mnist_meanflow mnist_integral_teacher mnist_integral \
+         mnist_velocity_noteacher; do
+  [ -d "runs/$d" ] && mv "runs/$d" "runs/_archive/${d}_legacy_$(date +%Y%m%d)"
+done
+ls runs/_archive
+```
+
+协议自检（10 秒，确认新代码 + 新配置生效）：
+
+```bash
+python -c "
+from config_utils import load_experiment_config
+for p in ['cifar_teacher', 'cifar_meanflow', 'cifar_integral_teacher']:
+    c = load_experiment_config(f'configs/experiments/{p}.yaml')
+    print(p, '| sigma_min/target:', c.get('teacher', {}).get('sigma_min'), '|',
+          'wd:', c['train']['weight_decay'], '|',
+          'teacher_cfg:', c['method'].get('teacher_cfg_scale'), '|',
+          'p_f:', c['method'].get('full_interval_prob'))
+"
 ```
 
 ### Phase 1：统一教师（MNIST 约 0.5h，CIFAR 约 4–6h）
@@ -118,6 +156,25 @@ python -u train.py --config configs/experiments/cifar_teacher.yaml
 # 产物：runs/unified_mnist_teacher/、runs/unified_cifar_teacher/
 ```
 
+训练完成后**必须确认**教师是新协议（否则 probe 会加载错 checkpoint）：
+
+```bash
+ls -lh runs/unified_mnist_teacher/checkpoints/final.pth \
+       runs/unified_cifar_teacher/checkpoints/final.pth
+python -c "
+from train import teacher_protocol_info
+from paths_utils import resolve_project_path
+for p in ['runs/unified_mnist_teacher/checkpoints/final.pth',
+          'runs/unified_cifar_teacher/checkpoints/final.pth']:
+    print(p, teacher_protocol_info(resolve_project_path(p)))
+"
+# 期望：legacy=False（sigma_min=0.0, lambda_weight=0.0）
+```
+
+学生训练启动时也会打印
+`Loaded teacher from .../unified_cifar_teacher/checkpoints/final.pth (V3 unified protocol: True)`，
+日志里可以用 `grep 'Loaded teacher'` 核对。
+
 ### Phase 2：3000-step 学生 probe（各约 5–10 分钟）
 
 ```bash
@@ -126,13 +183,23 @@ for cfg in cifar_meanflow cifar_integral_teacher; do
     --set name=probe_${cfg} --set paths.output_dir=runs/probe_${cfg} \
     --set train.n_steps=3000 --set train.sample_every=100000 \
     --set train.ckpt_every=100000 --set train.save_final=false
-  tail -4 runs/probe_${cfg}/metrics.jsonl
 done
+
+# 多指标体检（不要只看单一阈值）
+python probe_check.py runs/probe_cifar_meanflow/metrics.jsonl \
+                      runs/probe_cifar_integral_teacher/metrics.jsonl
 ```
 
-**通过标准**：`label_sensitivity` 从 step 0 的 ~0 明显上升（几千步内应看到 >0.02，
-继续升到 0.1+）；`uncond_gap` 同趋势；`loss_global/first/second/boundary` 均正常下降；
-无 NaN。若 `label_sensitivity` 长期 ≈0，先停止长跑并排查（参考 REPORT.md §7.3）。
+**通过标准（综合判断，不是单一阈值）**：
+
+1. `label_sensitivity` 与 `uncond_gap` 从 ~0 持续上升（趋势向上，而非长期贴 0）；
+2. `y_emb_std` / `y_emb_norm` 没有塌缩（不应比初始值小一个数量级）；
+3. `adaln_norm` 从零初始化正常增长（明显 > 初始值）；
+4. `loss_global/first/second/boundary` 均下降，无 NaN/Inf，`grad_norm` 无失控；
+5. 训练日志确认加载的是 `runs/unified_*_teacher` 的新教师。
+
+任一项异常 → 停止长跑，把两条 `metrics.jsonl` 和 `probe_check.py` 输出发回排查
+（参考 REPORT.md §7.3 的条件塌缩诊断）。
 
 ### Phase 3：MNIST A/C（各约 1–1.5h）
 

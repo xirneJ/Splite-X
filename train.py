@@ -175,6 +175,44 @@ def _check_model_matches_config(student, config: dict) -> None:
         )
 
 
+def teacher_protocol_info(checkpoint_path) -> dict:
+    """Read a teacher checkpoint's protocol metadata (V3 unified path check)."""
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    teacher_config = (checkpoint.get("experiment_config") or {}).get("teacher") or {}
+    sigma_min = teacher_config.get("sigma_min")
+    lambda_weight = teacher_config.get("lambda_weight")
+    legacy = (sigma_min not in (None, 0.0)) or (lambda_weight not in (None, 0.0))
+    return {
+        "sigma_min": sigma_min,
+        "lambda_weight": lambda_weight,
+        "legacy": bool(legacy),
+    }
+
+
+def enforce_teacher_protocol(checkpoint_path, allow_legacy: bool = False) -> dict:
+    """Reject legacy (sigma_min != 0 / negative-contrast) teachers unless allowed."""
+    info = teacher_protocol_info(checkpoint_path)
+    if info["legacy"] and not allow_legacy:
+        raise ValueError(
+            f"teacher checkpoint {checkpoint_path} does not follow the V3 unified "
+            f"protocol (teacher.sigma_min={info['sigma_min']!r}, "
+            f"teacher.lambda_weight={info['lambda_weight']!r}). Retrain the unified "
+            "teacher (configs/experiments/*_teacher.yaml) or set "
+            "method.allow_legacy_teacher=true for a compatibility experiment."
+        )
+    return info
+
+
+def _load_protocol_teacher(checkpoint_path, device, allow_legacy: bool):
+    info = enforce_teacher_protocol(checkpoint_path, allow_legacy=allow_legacy)
+    net = load_teacher_model(checkpoint_path, device=device)
+    print(
+        f"Loaded teacher from {checkpoint_path} "
+        f"(V3 unified protocol: {not info['legacy']})"
+    )
+    return net
+
+
 def build_student_and_objective(config: dict, device: torch.device):
     """Build the student network, its objective, and the checkpoint model type."""
     dataset = config["dataset"]
@@ -198,7 +236,11 @@ def build_student_and_objective(config: dict, device: torch.device):
                     "require an existing method.teacher_checkpoint, got "
                     f"{teacher_checkpoint!r}"
                 )
-            teacher = load_teacher_model(teacher_checkpoint_path, device=device)
+            teacher = _load_protocol_teacher(
+                teacher_checkpoint_path,
+                device,
+                allow_legacy=bool(method.get("allow_legacy_teacher", False)),
+            )
         if method.get("init_from_teacher"):
             student = create_student_from_teacher(
                 teacher,
@@ -236,7 +278,11 @@ def build_student_and_objective(config: dict, device: torch.device):
                 f"method.teacher_checkpoint was {teacher_checkpoint!r}. "
                 "Train one first with role=teacher."
             )
-        teacher = load_teacher_model(teacher_checkpoint_path, device=device)
+        teacher = _load_protocol_teacher(
+            teacher_checkpoint_path,
+            device,
+            allow_legacy=bool(method.get("allow_legacy_teacher", False)),
+        )
         if method.get("init_from_teacher"):
             student = create_baseline_student_from_teacher(
                 teacher,

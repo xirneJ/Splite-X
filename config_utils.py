@@ -74,6 +74,8 @@ METHOD_DEFAULTS = {
     "use_immiscible": False,
     # Optional warm start from the teacher checkpoint.
     "init_from_teacher": False,
+    # Allow a legacy (non-unified) teacher checkpoint, for compatibility experiments.
+    "allow_legacy_teacher": False,
     # Optional SplitMeanFlow-style teacher boundary distillation (integral only).
     "use_teacher_boundary": False,
     "teacher_boundary_weight": 1.0,

@@ -22,7 +22,11 @@ from inference import DiTInference
 from integral_utils import mean_velocity_to_integral, sample_ordered_times
 from splitmeanflow import SplitIntegralFlow, create_student_from_teacher
 from teacher import TeacherVelocityObjective, teacher_model_config_from_dit
-from train import build_checkpoint_meta
+from train import (
+    build_checkpoint_meta,
+    enforce_teacher_protocol,
+    teacher_protocol_info,
+)
 from trainer import Trainer, requires_grad, update_ema
 
 
@@ -1409,6 +1413,43 @@ class ConditioningProbeTests(unittest.TestCase):
         self.assertIn("uncond_gap", probe)
         # at initialization the adaLN conditioning path is exactly zero
         self.assertAlmostEqual(probe["label_sensitivity"], 0.0, places=5)
+
+
+class TeacherProtocolGuardTests(unittest.TestCase):
+    def _save(self, scratch, name, teacher_config):
+        path = os.path.join(scratch, name)
+        torch.save({"experiment_config": {"teacher": teacher_config}}, path)
+        return path
+
+    def test_unified_teacher_passes_the_guard(self):
+        scratch = make_scratch_dir()
+        try:
+            path = self._save(
+                scratch, "unified.pth", {"sigma_min": 0.0, "lambda_weight": 0.0}
+            )
+            info = teacher_protocol_info(path)
+            self.assertFalse(info["legacy"])
+            enforce_teacher_protocol(path)  # must not raise
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def test_legacy_teacher_is_rejected_unless_allowed(self):
+        scratch = make_scratch_dir()
+        try:
+            legacy_sigma = self._save(
+                scratch, "legacy_sigma.pth", {"sigma_min": 1e-6, "lambda_weight": 0.0}
+            )
+            legacy_neg = self._save(
+                scratch, "legacy_neg.pth", {"sigma_min": 0.0, "lambda_weight": 0.001}
+            )
+            for path in (legacy_sigma, legacy_neg):
+                self.assertTrue(teacher_protocol_info(path)["legacy"])
+                with self.assertRaises(ValueError):
+                    enforce_teacher_protocol(path)
+                # compatibility experiments may opt in explicitly
+                enforce_teacher_protocol(path, allow_legacy=True)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 class TrainerSmokeTests(unittest.TestCase):
