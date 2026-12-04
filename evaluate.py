@@ -377,6 +377,12 @@ def main(argv=None) -> int:
     results = []
     for raw_checkpoint in args.checkpoint:
         checkpoint_path = resolve_project_path(raw_checkpoint)
+        run_name = (
+            checkpoint_path.parent.parent.name
+            if checkpoint_path.parent.name == "checkpoints"
+            else checkpoint_path.parent.name
+        )
+        label = f"{run_name}/{checkpoint_path.name}"
         for weights in weight_sets:
             evaluator = build_evaluator(checkpoint_path, device, weights=weights)
             arch = evaluator["arch"]
@@ -420,9 +426,7 @@ def main(argv=None) -> int:
                         fid = compute_fid(real_m, real_s, features)
                         key = f"{steps}step_cfg{cfg_scale:g}"
                         entry["fid"][key] = fid
-                        print(
-                            f"{Path(checkpoint_path).name} [{weights}] | {key} | FID={fid:.4f}"
-                        )
+                        print(f"{label} [{weights}] | {key} | FID={fid:.4f}")
             else:
                 # Generation smoke test: one fixed batch, saved as a grid.
                 torch.manual_seed(int(args.seed))
@@ -445,7 +449,7 @@ def main(argv=None) -> int:
                 entry["generate_shape"] = list(images.shape)
                 entry["fid"] = None
                 print(
-                    f"{Path(checkpoint_path).name} [{weights}] | generated "
+                    f"{label} [{weights}] | generated "
                     f"{tuple(images.shape)} -> {grid_path}"
                 )
 
