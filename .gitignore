@@ -20,3 +20,4 @@ fid_stats/
 .uv-tmp-cache/
 .test-scratch/
 .scratch/
+.reference/
